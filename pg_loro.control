@@ -1,0 +1,6 @@
+comment = 'Experimental Loro snapshot and update primitives'
+default_version = '0.0.1'
+module_pathname = '$libdir/pg_loro'
+relocatable = false
+schema = 'loro'
+superuser = true

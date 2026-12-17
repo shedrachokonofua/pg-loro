@@ -40,18 +40,59 @@ fn as_owner<R>(f: impl FnOnce() -> R) -> R {
             o
         })
     });
+    with_user(owner, false, f)
+}
+
+/// Run `f` with `role` as the current user. PostgreSQL restores the previous user id and
+/// security context itself if `f` errors (transaction or subtransaction abort).
+/// `restricted` adds SECURITY_RESTRICTED_OPERATION, as autovacuum and REINDEX do when they
+/// run a table owner's code: inside, the code cannot SET ROLE back to the caller.
+pub fn with_user<R>(role: pg_sys::Oid, restricted: bool, f: impl FnOnce() -> R) -> R {
     let mut uid = pg_sys::Oid::INVALID;
     let mut ctx: i32 = 0;
-    // SAFETY: plain FFI calls on backend-local state, used exactly as PostgreSQL's own
-    // RI triggers do; `owner` is a valid role oid read from pg_class above.
+    let mut flags = pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32;
+    if restricted {
+        flags |= pg_sys::SECURITY_RESTRICTED_OPERATION as i32;
+    }
+    // SAFETY: plain FFI calls on backend-local state, used exactly as PostgreSQL's own RI
+    // triggers and autovacuum do; `role` is a role oid read from the catalogs by the caller.
     unsafe {
         pg_sys::GetUserIdAndSecContext(&mut uid, &mut ctx);
-        pg_sys::SetUserIdAndSecContext(owner, ctx | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32);
+        pg_sys::SetUserIdAndSecContext(role, ctx | flags);
     }
     let r = f();
     // SAFETY: restores the values read above.
     unsafe { pg_sys::SetUserIdAndSecContext(uid, ctx) };
     r
+}
+
+/// Maintenance step for one binding, run as the table's owner in a security-restricted
+/// context: loro.maintain is run by a superuser (or the worker), and the UPDATE fires the
+/// owner's own triggers and index expressions, which must not run with superuser rights.
+/// `stmt` takes $1 bigint, $2 bigint, $3 interval. Returns the number of rows updated.
+#[pg_extern]
+fn loro_exec_as_owner(
+    relation: pg_sys::Oid,
+    stmt: &str,
+    a: i64,
+    b: i64,
+    c: pgrx::datum::Interval,
+) -> i64 {
+    let owner = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT relowner FROM pg_catalog.pg_class WHERE oid = $1",
+        &[relation.into()],
+    )
+    .ok()
+    .flatten()
+    .or_fail(Code::State, "bound relation no longer exists");
+    with_user(owner, true, || {
+        Spi::connect_mut(|client| {
+            client
+                .update(stmt, None, &[a.into(), b.into(), c.into()])
+                .map(|t| t.len() as i64)
+        })
+        .or_fail(Code::Internal, "maintenance statement failed")
+    })
 }
 
 pub fn insert(
@@ -62,12 +103,13 @@ pub fn insert(
     from_version: &[u8],
     to_version: &[u8],
     actor: Option<String>,
+    writers: Vec<String>,
     paths: Vec<String>,
     notify: bool,
 ) -> i64 {
     let seq: i64 = as_owner(|| Spi::get_one_with_args::<i64>(
-        "INSERT INTO loro.journal(doc_id, relation, kind, update, from_version, to_version, actor, paths)
-         VALUES ($1, $2::oid::regclass, $3, $4, $5, $6, coalesce($7, session_user::text), $8) RETURNING seq",
+        "INSERT INTO loro.journal(doc_id, relation, kind, update, from_version, to_version, actor, writers, paths)
+         VALUES ($1, $2::oid::regclass, $3, $4, $5, $6, coalesce($7, session_user::text), $8, $9) RETURNING seq",
         &[
             Uuid::from_bytes(doc_id).into(),
             relation.map(|o| o.to_u32() as i64).into(),
@@ -76,6 +118,7 @@ pub fn insert(
             from_version.into(),
             to_version.into(),
             actor.into(),
+            writers.into(),
             paths.into(),
         ],
     ))
@@ -196,6 +239,7 @@ fn loro_append(
         &crate::doc::encode_vv(&m.partial_start_vv),
         &crate::doc::encode_vv(&m.partial_end_vv),
         actor,
+        vec![],
         vec![],
         true,
     )

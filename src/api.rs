@@ -1,7 +1,9 @@
 //! Value-level SQL API: every function takes and returns plain values, so it composes
 //! with any table, RLS policy, trigger, view or extension.
 use crate::doc::{Doc, cheap_version, decode_frontiers, decode_vv, limit, to_frontiers};
-use crate::envelope::{Envelope, FLAG_SHALLOW, Header, is_envelope};
+use crate::envelope::{
+    Envelope, FLAG_SHALLOW, Header, S_FRONTIERS, S_VERSION, head_ids, head_section, is_envelope,
+};
 use crate::error::{Code, OrFail, fail};
 use crate::guc;
 use crate::metrics::{M, Timer, add};
@@ -290,13 +292,27 @@ fn loro_branch_diff(base: &[u8], branch: &[u8]) -> Vec<u8> {
 
 // ---------------------------------------------------------------- versions
 
+// Header reads take a prefix of the value (`substring(doc FROM 1 FOR n)` in the SQL
+// wrappers, a TOAST slice) and return NULL when it is too short; the wrappers then
+// fall back to the `_full` variants. Raw Loro blobs always take the full path.
+
 #[pg_extern(immutable, parallel_safe)]
-fn loro_version(doc: &[u8]) -> Vec<u8> {
+fn loro_version_head(prefix: &[u8]) -> Option<Vec<u8>> {
+    head_section(prefix, S_VERSION).map(<[u8]>::to_vec)
+}
+
+#[pg_extern(immutable, parallel_safe)]
+fn loro_version_full(doc: &[u8]) -> Vec<u8> {
     cheap_version(doc)
 }
 
 #[pg_extern(immutable, parallel_safe)]
-fn loro_frontiers(doc: &[u8]) -> Vec<u8> {
+fn loro_frontiers_head(prefix: &[u8]) -> Option<Vec<u8>> {
+    head_section(prefix, S_FRONTIERS).map(<[u8]>::to_vec)
+}
+
+#[pg_extern(immutable, parallel_safe)]
+fn loro_frontiers_full(doc: &[u8]) -> Vec<u8> {
     if is_envelope(doc) {
         Header::parse(doc).frontiers().to_vec()
     } else {
@@ -304,19 +320,15 @@ fn loro_frontiers(doc: &[u8]) -> Vec<u8> {
     }
 }
 
+/// NULL for raw Loro blobs (no identity until stored through a binding or loro.from_loro).
 #[pg_extern(immutable, parallel_safe)]
-fn loro_doc_id(doc: &[u8]) -> Option<Uuid> {
-    // NULL for raw Loro blobs (no identity until stored through a binding or loro.from_loro).
-    is_envelope(doc).then(|| uuid(Header::parse(doc).doc_id))
+fn loro_doc_id_head(prefix: &[u8]) -> Option<Uuid> {
+    head_ids(prefix).map(|(id, _)| uuid(id))
 }
 
 #[pg_extern(immutable, parallel_safe)]
-fn loro_parent_id(doc: &[u8]) -> Option<Uuid> {
-    if !is_envelope(doc) {
-        return None;
-    }
-    let p = Header::parse(doc).parent_id;
-    (p != [0; 16]).then(|| uuid(p))
+fn loro_parent_id_head(prefix: &[u8]) -> Option<Uuid> {
+    head_ids(prefix).and_then(|(_, p)| (p != [0; 16]).then(|| uuid(p)))
 }
 
 #[pg_extern(immutable, parallel_safe)]

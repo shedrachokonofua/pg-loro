@@ -185,6 +185,7 @@ fn loro_binding_trigger<'a>(
             &crate::doc::encode_vv(&from),
             &crate::doc::encode_vv(&to),
             crate::journal::actor_setting(),
+            writers(&d.env, &from, &to),
             changed,
             notify,
         );
@@ -197,4 +198,24 @@ fn loro_binding_trigger<'a>(
     }
     t.done(Phase::Trigger, raw.len());
     Ok(Some(new))
+}
+
+/// Loro-level writers of the delta `from..to`: actor names for server-side peers (from the
+/// envelope's actor map), the peer id for client peers. Sorted, without duplicates.
+fn writers(
+    env: &crate::envelope::Envelope,
+    from: &VersionVector,
+    to: &VersionVector,
+) -> Vec<String> {
+    let mut w: Vec<String> = to
+        .iter()
+        .filter(|(p, c)| from.get(p).copied().unwrap_or(0) < **c)
+        .map(|(p, _)| {
+            env.actor_of(*p)
+                .map_or_else(|| p.to_string(), str::to_string)
+        })
+        .collect();
+    w.sort_unstable();
+    w.dedup();
+    w
 }

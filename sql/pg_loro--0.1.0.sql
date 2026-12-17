@@ -38,7 +38,8 @@ CREATE TABLE loro.journal (
     update        bytea       NOT NULL,
     from_version  bytea       NOT NULL,
     to_version    bytea       NOT NULL,
-    actor         text,
+    actor         text,       -- committing identity: pg_loro.actor, else session_user
+    writers       text[]      NOT NULL DEFAULT '{}',  -- Loro actors (or client peer ids) whose changes are in update
     paths         text[]      NOT NULL DEFAULT '{}',
     committed_at  timestamptz NOT NULL DEFAULT now(),
     xid           xid8        NOT NULL DEFAULT pg_current_xact_id()
@@ -50,6 +51,8 @@ CREATE INDEX journal_unfolded ON loro.journal (doc_id, seq) WHERE kind = 'append
 CREATE INDEX journal_committed_at ON loro.journal (committed_at);
 ALTER TABLE loro.journal SET (toast_tuple_target = 8160);
 SELECT pg_catalog.pg_extension_config_dump('loro.journal', '');
+-- The sequence too, or a restored database would reuse journal sequence numbers.
+SELECT pg_catalog.pg_extension_config_dump('loro.journal_seq_seq', '');
 
 -------------------------------------------------------------------------------
 -- Construction and writes
@@ -113,15 +116,31 @@ COMMENT ON FUNCTION loro.branch_diff(bytea, bytea) IS 'Changes on branch missing
 -- Versions
 -------------------------------------------------------------------------------
 
-CREATE FUNCTION loro.version(doc bytea) RETURNS bytea
-  AS 'MODULE_PATHNAME', 'loro_version_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-COMMENT ON FUNCTION loro.version(bytea) IS 'Encoded Loro version vector (integrated ops); O(1) for documents';
-CREATE FUNCTION loro.frontiers(doc bytea) RETURNS bytea
-  AS 'MODULE_PATHNAME', 'loro_frontiers_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-CREATE FUNCTION loro.doc_id(doc bytea) RETURNS uuid
-  AS 'MODULE_PATHNAME', 'loro_doc_id_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-CREATE FUNCTION loro.parent_id(doc bytea) RETURNS uuid
-  AS 'MODULE_PATHNAME', 'loro_parent_id_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+-- Header reads use a prefix slice of the value (see envelope.rs): a version check on a
+-- multi-megabyte document reads a few hundred bytes. NULL-in/NULL-out like STRICT, but
+-- not declared STRICT so the planner can inline them (also into index expressions).
+CREATE FUNCTION loro._version_head(prefix bytea) RETURNS bytea
+  AS 'MODULE_PATHNAME', 'loro_version_head_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+CREATE FUNCTION loro._version_full(doc bytea) RETURNS bytea
+  AS 'MODULE_PATHNAME', 'loro_version_full_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+CREATE FUNCTION loro._frontiers_head(prefix bytea) RETURNS bytea
+  AS 'MODULE_PATHNAME', 'loro_frontiers_head_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+CREATE FUNCTION loro._frontiers_full(doc bytea) RETURNS bytea
+  AS 'MODULE_PATHNAME', 'loro_frontiers_full_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+CREATE FUNCTION loro._doc_id_head(prefix bytea) RETURNS uuid
+  AS 'MODULE_PATHNAME', 'loro_doc_id_head_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+CREATE FUNCTION loro._parent_id_head(prefix bytea) RETURNS uuid
+  AS 'MODULE_PATHNAME', 'loro_parent_id_head_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION loro.version(doc bytea) RETURNS bytea LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN coalesce(loro._version_head(substring(doc FROM 1 FOR 2048)), loro._version_full(doc));
+COMMENT ON FUNCTION loro.version(bytea) IS 'Encoded Loro version vector (integrated ops); reads only the envelope header';
+CREATE FUNCTION loro.frontiers(doc bytea) RETURNS bytea LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN coalesce(loro._frontiers_head(substring(doc FROM 1 FOR 2048)), loro._frontiers_full(doc));
+CREATE FUNCTION loro.doc_id(doc bytea) RETURNS uuid LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN loro._doc_id_head(substring(doc FROM 1 FOR 64));
+CREATE FUNCTION loro.parent_id(doc bytea) RETURNS uuid LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN loro._parent_id_head(substring(doc FROM 1 FOR 64));
 CREATE FUNCTION loro.version_json(version bytea) RETURNS jsonb
   AS 'MODULE_PATHNAME', 'loro_version_json_wrapper' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 CREATE FUNCTION loro.frontiers_json(frontiers bytea) RETURNS jsonb
@@ -285,7 +304,9 @@ CREATE FUNCTION loro._trigger_name(doc_column name) RETURNS name
 CREATE FUNCTION loro._install(b loro.bindings) RETURNS void
   LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  EXECUTE format('DROP TRIGGER IF EXISTS %I ON %s', loro._trigger_name(b.doc_column), b.relation);
+  IF EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = b.relation AND tgname = loro._trigger_name(b.doc_column)) THEN
+    EXECUTE format('DROP TRIGGER %I ON %s', loro._trigger_name(b.doc_column), b.relation);
+  END IF;
   EXECUTE format(
     'CREATE TRIGGER %I BEFORE INSERT OR UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION loro.binding_trigger(%L, %L, %L, %L, %L, %L, %L)',
     loro._trigger_name(b.doc_column), b.relation, b.doc_column,
@@ -369,7 +390,9 @@ BEGIN
   IF NOT pg_has_role(current_user, (SELECT relowner FROM pg_class WHERE oid = relation), 'USAGE') THEN
     RAISE EXCEPTION 'pg_loro: only the owner of % can detach it', relation USING ERRCODE = '42501';
   END IF;
-  EXECUTE format('DROP TRIGGER IF EXISTS %I ON %s', loro._trigger_name(doc_column), relation);
+  IF EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = relation AND tgname = loro._trigger_name(doc_column)) THEN
+    EXECUTE format('DROP TRIGGER %I ON %s', loro._trigger_name(doc_column), relation);
+  END IF;
   DELETE FROM loro.bindings b WHERE b.relation = detach.relation AND b.doc_column = detach.doc_column;
   RETURN FOUND;
 END $$;
@@ -389,44 +412,52 @@ END $$;
 -- Maintenance (the preloaded worker calls this; pg_cron works too)
 -------------------------------------------------------------------------------
 
+CREATE FUNCTION loro._exec_as_owner(relation regclass, stmt text, a bigint, b bigint, c interval) RETURNS bigint
+  AS 'MODULE_PATHNAME', 'loro_exec_as_owner_wrapper' LANGUAGE C VOLATILE STRICT;
+REVOKE EXECUTE ON FUNCTION loro._exec_as_owner(regclass, text, bigint, bigint, interval) FROM PUBLIC;
+
 CREATE FUNCTION loro.maintain(max_documents integer DEFAULT NULL, compact boolean DEFAULT true,
-                              fold_threshold integer DEFAULT NULL) RETURNS jsonb
+                              fold_threshold integer DEFAULT NULL, compact_threshold bigint DEFAULT NULL) RETURNS jsonb
   LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   b loro.bindings;
   lim integer := coalesce(max_documents, current_setting('pg_loro.worker_batch')::integer);
   fold_min integer := coalesce(fold_threshold, current_setting('pg_loro.fold_threshold')::integer);
-  threshold bigint := pg_size_bytes(current_setting('pg_loro.compact_threshold'));
+  threshold bigint := coalesce(compact_threshold, pg_size_bytes(current_setting('pg_loro.compact_threshold')));
   keep interval := make_interval(hours => current_setting('pg_loro.compact_keep_hours')::integer);
   retention interval := make_interval(hours => greatest(current_setting('pg_loro.compact_keep_hours')::integer, 1));
-  folded bigint := 0; compacted bigint := 0; pruned bigint := 0; n bigint;
+  folded bigint := 0; compacted bigint := 0; pruned bigint := 0;
 BEGIN
+  -- Each step runs as the table owner in a security-restricted context (loro._exec_as_owner),
+  -- and a failing binding is reported and skipped rather than stopping maintenance.
   FOR b IN SELECT * FROM loro.bindings ORDER BY relation::text LOOP
-    IF b.mode = 'journal' THEN
-      EXECUTE format(
-        'UPDATE %1$s SET %2$I = loro.fold(%2$I) WHERE ctid = ANY (ARRAY(
-           SELECT t.ctid FROM %1$s t
-           JOIN (SELECT doc_id FROM loro.journal WHERE kind = ''append'' AND relation = $3
-                 GROUP BY doc_id HAVING count(*) >= $1 OR min(committed_at) < now() - interval ''1 minute''
-                 LIMIT $2) j ON loro.doc_id(t.%2$I) = j.doc_id
-           FOR NO KEY UPDATE OF t SKIP LOCKED))', b.relation, b.doc_column)
-        USING fold_min, lim, b.relation;
-      GET DIAGNOSTICS n = ROW_COUNT; folded := folded + n;
-    END IF;
-    IF compact THEN
-      EXECUTE format(
-        'UPDATE %1$s SET %2$I = loro.compact_history(%2$I, $3) WHERE ctid = ANY (ARRAY(
-           SELECT ctid FROM %1$s WHERE octet_length(%2$I) > $1 LIMIT $2 FOR NO KEY UPDATE SKIP LOCKED))',
-        b.relation, b.doc_column)
-        USING threshold, lim, keep;
-      GET DIAGNOSTICS n = ROW_COUNT; compacted := compacted + n;
-    END IF;
+    BEGIN
+      IF b.mode = 'journal' THEN
+        folded := folded + loro._exec_as_owner(b.relation, format(
+          'UPDATE %1$s SET %2$I = loro.fold(%2$I) WHERE ctid = ANY (ARRAY(
+             SELECT t.ctid FROM %1$s t
+             JOIN (SELECT doc_id FROM loro.journal WHERE kind = ''append'' AND relation = %3$L::regclass
+                   GROUP BY doc_id HAVING count(*) >= $1 OR min(committed_at) < now() - interval ''1 minute''
+                   LIMIT $2) j ON loro.doc_id(t.%2$I) = j.doc_id
+             FOR NO KEY UPDATE OF t SKIP LOCKED))', b.relation, b.doc_column, b.relation::oid),
+          fold_min, lim, keep);
+      END IF;
+      IF compact THEN
+        compacted := compacted + loro._exec_as_owner(b.relation, format(
+          'UPDATE %1$s SET %2$I = loro.compact_history(%2$I, $3) WHERE ctid = ANY (ARRAY(
+             SELECT ctid FROM %1$s WHERE octet_length(%2$I) > $1 LIMIT $2 FOR NO KEY UPDATE SKIP LOCKED))',
+          b.relation, b.doc_column),
+          threshold, lim, keep);
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'pg_loro: maintenance of %.% failed: %', b.relation, b.doc_column, SQLERRM;
+    END;
   END LOOP;
   DELETE FROM loro.journal WHERE kind IN ('commit', 'folded') AND committed_at < now() - retention;
   GET DIAGNOSTICS pruned = ROW_COUNT;
   RETURN jsonb_build_object('folded', folded, 'compacted', compacted, 'journal_pruned', pruned);
 END $$;
-COMMENT ON FUNCTION loro.maintain(integer, boolean, integer) IS
+COMMENT ON FUNCTION loro.maintain(integer, boolean, integer, bigint) IS
   'Fold journal-mode appends, compact documents over pg_loro.compact_threshold keeping pg_loro.compact_keep_hours of history, prune the journal';
 
 -------------------------------------------------------------------------------
@@ -521,10 +552,11 @@ COMMENT ON VIEW loro.stat_metrics IS 'Flat (name, labels, value) series for the 
 REVOKE ALL ON loro.journal FROM PUBLIC;
 GRANT SELECT ON loro.journal TO PUBLIC;
 GRANT SELECT, INSERT, UPDATE, DELETE ON loro.bindings TO PUBLIC;
-REVOKE EXECUTE ON FUNCTION loro.maintain(integer, boolean, integer), loro.reset_stats(), loro.reinstall(),
-  loro._install(loro.bindings), loro._compact_before(bytea, bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION loro.maintain(integer, boolean, integer, bigint), loro.reset_stats(), loro.reinstall() FROM PUBLIC;
+-- loro._install stays callable: attach runs as the caller and CREATE TRIGGER requires ownership.
 REVOKE ALL ON loro.stat_counters, loro.stat_latencies, loro.stat_bindings, loro.stat_metrics FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION loro._stat_counters(), loro._stat_latencies(), loro.stat_bindings(),
   loro.largest_documents(regclass, name, integer) FROM PUBLIC;
+GRANT USAGE ON SCHEMA loro TO pg_monitor;
 GRANT SELECT ON loro.stat_counters, loro.stat_latencies, loro.stat_bindings, loro.stat_metrics TO pg_monitor;
 GRANT EXECUTE ON FUNCTION loro._stat_counters(), loro._stat_latencies(), loro.stat_bindings() TO pg_monitor;

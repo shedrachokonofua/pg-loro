@@ -6,7 +6,7 @@ publish = false
 
 [lib]
 name = "pg_loro"
-crate-type = ["cdylib", "lib"]
+crate-type = ["cdylib"]
 
 [features]
 default = ["pg19"]

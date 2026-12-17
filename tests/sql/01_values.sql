@@ -146,4 +146,24 @@ SET pg_loro.max_projection_size = '1kB';
 SELECT pg_temp.expect_error($$SELECT loro.to_jsonb(loro.from_json(jsonb_build_object('t', repeat('x', 5000))))$$, '54000');
 RESET pg_loro.max_projection_size;
 
+-- Header reads come from a prefix slice; they must equal a full decode, including the
+-- fallback when the version vector does not fit the slice (200 peers ~ 2.4kB > 2048).
+DO $$
+DECLARE d bytea := loro.new(); i int; big bytea;
+BEGIN
+  FOR i IN 1..200 LOOP
+    d := loro.patch(d, jsonb_build_object('op','set','path','m/k' || i,'value', i), 'actor-' || i);
+  END LOOP;
+  ASSERT octet_length(loro.version(d)) > 2048, octet_length(loro.version(d))::text;
+  ASSERT loro.version(d) = loro._version_full(d);
+  ASSERT loro.frontiers(d) = loro._frontiers_full(d);
+  big := loro.patch(loro.new(), jsonb_build_object('op','set','path','x/y','value', (SELECT string_agg(md5(g::text), '') FROM generate_series(1, 20000) g)));
+  ASSERT loro._version_head(substring(big FROM 1 FOR 2048)) = loro._version_full(big);
+  ASSERT loro.doc_id(big) IS NOT NULL AND loro.parent_id(big) IS NULL;
+  ASSERT loro.parent_id(loro.fork(big)) = loro.doc_id(big);
+  -- raw Loro blobs: no identity, version through the full path
+  ASSERT loro.doc_id(loro.export_snapshot(big)) IS NULL;
+  ASSERT loro.version(loro.export_snapshot(big)) = loro.version(big);
+END $$;
+
 SELECT '01_values: ok';

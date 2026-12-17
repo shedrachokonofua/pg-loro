@@ -52,6 +52,8 @@ BEGIN
          (SELECT paths FROM loro.journal WHERE doc_id = loro.doc_id(r.doc))::text;
   ASSERT loro.get(r.doc, (SELECT paths[2] FROM loro.journal WHERE doc_id = loro.doc_id(r.doc)) || '/kind') = '"card"';
   ASSERT (SELECT relation FROM loro.journal WHERE doc_id = loro.doc_id(r.doc)) = 'canvases'::regclass;
+  ASSERT (SELECT writers FROM loro.journal WHERE doc_id = loro.doc_id(r.doc)) = ARRAY['human:shed'];
+  ASSERT (SELECT actor FROM loro.journal WHERE doc_id = loro.doc_id(r.doc)) = session_user;
 END $$;
 
 -- The data column is queryable and indexable like any jsonb column.
@@ -68,6 +70,7 @@ DECLARE j loro.journal; d bytea := (SELECT doc FROM canvases);
 BEGIN
   SELECT * INTO j FROM loro.journal WHERE doc_id = loro.doc_id(d) ORDER BY seq DESC LIMIT 1;
   ASSERT j.actor = 'agent:investigator', j.actor;
+  ASSERT j.writers = ARRAY['agent:investigator'], j.writers::text;
   ASSERT j.paths = ARRAY['meta'];
   ASSERT j.to_version = loro.version(d);
   -- replaying the journal reconstructs the document
@@ -155,7 +158,7 @@ DROP OWNED BY loro_intruder; DROP ROLE loro_intruder;
 -- Bindings and journal are dumped as extension configuration; reinstall restores triggers.
 DO $$ BEGIN
   ASSERT (SELECT array_agg(c::regclass::text ORDER BY c::regclass::text) FROM pg_extension e, unnest(e.extconfig) c
-          WHERE e.extname = 'pg_loro') = ARRAY['loro.bindings', 'loro.journal'];
+          WHERE e.extname = 'pg_loro') = ARRAY['loro.bindings', 'loro.journal', 'loro.journal_seq_seq'];
   ASSERT loro.reinstall() = 1;
 END $$;
 

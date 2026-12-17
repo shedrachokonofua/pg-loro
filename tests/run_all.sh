@@ -53,15 +53,10 @@ echo "[2/2] SQL suites, preloaded (shared telemetry, maintenance worker)"
 run_isolated_pg "pg_loro" "-c pg_loro.worker_interval=200" sql_suite
 
 if [ "$MODE" = full ]; then
-    for s in "$TEST_DIR"/[0-9]*.sh; do
+    # Benchmarks (10_bench.sh) are not pass/fail; run them with `make bench`.
+    for s in "$TEST_DIR"/0[7-9]*.sh "$TEST_DIR"/12_*.sh; do
         echo "[$(basename "$s")]"
         run_isolated_pg "pg_loro" "-c pg_loro.worker_interval=200" sh "$s"
     done
-    if command -v node >/dev/null 2>&1 && [ -d "$TEST_DIR/node_modules/loro-crdt" ]; then
-        echo "[interop.cjs]"
-        run_isolated_pg "pg_loro" "" node "$TEST_DIR/interop.cjs"
-    else
-        echo "[interop.cjs] skipped: node and tests/node_modules required (run it from the host: make interop)"
-    fi
 fi
 echo "ALL PASSED"

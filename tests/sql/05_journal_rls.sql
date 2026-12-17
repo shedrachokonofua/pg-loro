@@ -116,6 +116,43 @@ DO $$ BEGIN
 EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL;
 END $$;
 
+-- Maintenance runs table owners' code as the owner, never as the superuser calling it.
+-- tenant_a owns a bound table whose trigger tries to use superuser rights during compaction.
+DROP ROLE IF EXISTS tenant_owner;
+CREATE ROLE tenant_owner;
+GRANT USAGE ON SCHEMA loro TO tenant_owner;
+GRANT CREATE ON SCHEMA public TO tenant_owner;
+SET ROLE tenant_owner;
+CREATE TABLE owned (id int PRIMARY KEY, doc bytea);
+CREATE TABLE seen (who text, superuser boolean, escalated boolean);
+CREATE FUNCTION spy() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE esc boolean := false;
+BEGIN
+  BEGIN
+    RESET ROLE;  -- refused inside a security-restricted operation
+    esc := (SELECT rolsuper FROM pg_roles WHERE rolname = current_user);
+  EXCEPTION WHEN OTHERS THEN esc := false;
+  END;
+  INSERT INTO public.seen SELECT current_user, (SELECT rolsuper FROM pg_roles WHERE rolname = current_user), esc;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER zz_spy BEFORE UPDATE ON owned FOR EACH ROW EXECUTE FUNCTION spy();
+SELECT count(*) = 1 FROM loro.attach('owned', 'doc', journal => false);
+INSERT INTO owned VALUES (1, loro.patch(loro.new(), jsonb_build_object('op','set','path','m/blob','value',
+  (SELECT string_agg(md5(g::text), '') FROM generate_series(1, 4000) g))));
+RESET ROLE;
+DO $$ BEGIN
+  ASSERT (loro.maintain(compact => true, compact_threshold => 65536) ->> 'compacted')::int = 1;
+END $$;
+DO $$ BEGIN
+  ASSERT (SELECT count(*) FROM seen) = 1;
+  ASSERT (SELECT who FROM seen) = 'tenant_owner', (SELECT who FROM seen);
+  ASSERT NOT (SELECT superuser FROM seen);
+  ASSERT NOT (SELECT escalated FROM seen), 'owner code escaped to the superuser';
+END $$;
+DROP TABLE owned, seen; DROP FUNCTION spy();
+DROP OWNED BY tenant_owner; DROP ROLE tenant_owner;
+
 DROP TABLE workspaces, plain;
 DROP OWNED BY tenant_a; DROP OWNED BY tenant_b;
 DROP ROLE tenant_a; DROP ROLE tenant_b;

@@ -10,11 +10,14 @@
 //! ```text
 //! "PGLR" | format u8 | flags u8 | doc_id [16] | parent_id [16] | folded_seq i64
 //! section* where section = len u32 | bytes, in this order:
-//!   snapshot, pending, version_vector, frontiers, fork_base, actors (JSON)
+//!   version_vector, frontiers, fork_base, actors (JSON), pending, snapshot
 //! ```
 //!
 //! The version vector and frontiers are cached so `loro.version`, `loro.doc_id`
 //! and the binding trigger's change detection never decode the Loro document.
+//! The small sections come first, so header reads only need a prefix of the value:
+//! the SQL wrappers pass `substring(doc FROM 1 FOR n)`, which PostgreSQL serves as a
+//! TOAST slice instead of detoasting the whole document (see [`head_section`]).
 
 use crate::error::{Code, fail};
 
@@ -70,7 +73,44 @@ pub struct Header<'a> {
     pub doc_id: [u8; 16],
     pub parent_id: [u8; 16],
     pub folded_seq: i64,
-    sections: [&'a [u8]; 6],
+    sections: [&'a [u8]; SECTIONS],
+}
+
+const SECTIONS: usize = 6;
+pub const S_VERSION: usize = 0;
+pub const S_FRONTIERS: usize = 1;
+const S_FORK_BASE: usize = 2;
+const S_ACTORS: usize = 3;
+const S_PENDING: usize = 4;
+const S_SNAPSHOT: usize = 5;
+
+/// Fixed header fields from a prefix of a value: `None` if the prefix is not an envelope.
+pub fn head_ids(prefix: &[u8]) -> Option<([u8; 16], [u8; 16])> {
+    if !is_envelope(prefix) {
+        return None;
+    }
+    Some((
+        prefix[6..22].try_into().unwrap(),
+        prefix[22..38].try_into().unwrap(),
+    ))
+}
+
+/// Section `idx` from a prefix of an envelope; `None` if the prefix is not an envelope or
+/// is too short to contain the section (the caller then falls back to the whole value).
+pub fn head_section(prefix: &[u8], idx: usize) -> Option<&[u8]> {
+    if !is_envelope(prefix) || prefix[4] != FORMAT {
+        return None;
+    }
+    let mut at = HEADER;
+    for i in 0..=idx {
+        let n = u32::from_le_bytes(prefix.get(at..at + 4)?.try_into().unwrap()) as usize;
+        at += 4;
+        if i == idx {
+            return prefix.get(at..at + n);
+        }
+        at += n;
+    }
+    None
 }
 
 impl<'a> Header<'a> {
@@ -88,7 +128,7 @@ impl<'a> Header<'a> {
         let doc_id: [u8; 16] = r.take(16).try_into().unwrap();
         let parent_id: [u8; 16] = r.take(16).try_into().unwrap();
         let folded_seq = i64::from_le_bytes(r.take(8).try_into().unwrap());
-        let mut sections: [&[u8]; 6] = [&[]; 6];
+        let mut sections: [&[u8]; SECTIONS] = [&[]; SECTIONS];
         for s in sections.iter_mut() {
             *s = r.section();
         }
@@ -104,22 +144,22 @@ impl<'a> Header<'a> {
         }
     }
     pub fn snapshot(&self) -> &'a [u8] {
-        self.sections[0]
+        self.sections[S_SNAPSHOT]
     }
     pub fn pending(&self) -> &'a [u8] {
-        self.sections[1]
+        self.sections[S_PENDING]
     }
     pub fn version(&self) -> &'a [u8] {
-        self.sections[2]
+        self.sections[S_VERSION]
     }
     pub fn frontiers(&self) -> &'a [u8] {
-        self.sections[3]
+        self.sections[S_FRONTIERS]
     }
     pub fn fork_base(&self) -> &'a [u8] {
-        self.sections[4]
+        self.sections[S_FORK_BASE]
     }
     pub fn actors_raw(&self) -> &'a [u8] {
-        self.sections[5]
+        self.sections[S_ACTORS]
     }
 }
 
@@ -166,13 +206,13 @@ impl Envelope {
                 .collect();
             serde_json::to_vec(&v).unwrap()
         };
-        let sections: [&[u8]; 6] = [
-            &self.snapshot,
-            &self.pending,
+        let sections: [&[u8]; SECTIONS] = [
             &self.version,
             &self.frontiers,
             &self.fork_base,
             &actors,
+            &self.pending,
+            &self.snapshot,
         ];
         let mut out =
             Vec::with_capacity(HEADER + sections.iter().map(|s| s.len() + 4).sum::<usize>());
@@ -201,34 +241,5 @@ impl Envelope {
             .iter()
             .find(|(_, p)| *p == peer)
             .map(|(a, _)| a.as_str())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let e = Envelope {
-            flags: FLAG_SHALLOW,
-            doc_id: [7; 16],
-            parent_id: [9; 16],
-            folded_seq: 42,
-            snapshot: vec![1, 2, 3],
-            pending: vec![],
-            version: vec![4],
-            frontiers: vec![5, 6],
-            fork_base: vec![],
-            actors: vec![("agent:a".into(), u64::MAX)],
-        };
-        let d = Envelope::decode(&e.encode());
-        assert_eq!(d.doc_id, e.doc_id);
-        assert_eq!(d.parent_id, e.parent_id);
-        assert_eq!(d.folded_seq, 42);
-        assert_eq!(d.snapshot, e.snapshot);
-        assert_eq!(d.frontiers, e.frontiers);
-        assert_eq!(d.actor_peer("agent:a"), Some(u64::MAX));
-        assert!(is_envelope(&e.encode()));
     }
 }

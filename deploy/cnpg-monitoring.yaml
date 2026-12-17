@@ -1,0 +1,74 @@
+# CloudNativePG custom metrics for pg_loro.
+# Reference from the Cluster:
+#   spec.monitoring.customQueriesConfigMap: [{ name: pg-loro-monitoring, key: queries }]
+# The exporter connects as cnpg's monitoring role (member of pg_monitor), which is
+# granted the telemetry views. Every query is skipped in databases without pg_loro.
+# Counters and histograms are cluster-wide when pg_loro is in shared_preload_libraries.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pg-loro-monitoring
+  labels:
+    cnpg.io/reload: ""
+data:
+  queries: |
+    pg_loro:
+      query: "SELECT metric, value FROM loro.stat_counters"
+      predicate_query: "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_loro')"
+      target_databases: ["*"]
+      metrics:
+        - metric:
+            usage: LABEL
+            description: "pg_loro counter name (patches, stale_rejections, sync_bytes, ...)"
+        - value:
+            usage: COUNTER
+            description: "Cumulative value since loro.stat_reset_time()"
+
+    pg_loro_phase:
+      query: >-
+        SELECT phase, calls, total_us, p50_us, p95_us, p99_us, max_us
+          FROM loro.stat_latencies
+      predicate_query: "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_loro')"
+      target_databases: ["*"]
+      metrics:
+        - phase:
+            usage: LABEL
+            description: "open, merge, save, projection, patch, trigger, sync, compact, fold"
+        - calls:
+            usage: COUNTER
+            description: "Operations measured"
+        - total_us:
+            usage: COUNTER
+            description: "Total time (microseconds)"
+        - p50_us:
+            usage: GAUGE
+            description: "Median latency bucket bound (microseconds)"
+        - p95_us:
+            usage: GAUGE
+            description: "p95 latency bucket bound (microseconds)"
+        - p99_us:
+            usage: GAUGE
+            description: "p99 latency bucket bound (microseconds)"
+        - max_us:
+            usage: GAUGE
+            description: "Slowest operation (microseconds)"
+
+    pg_loro_binding:
+      query: >-
+        SELECT relation::text AS relation, doc_column::text AS doc_column, mode,
+               est_documents, table_bytes, toast_bytes, unfolded_appends,
+               coalesce(extract(epoch FROM now() - oldest_unfolded), 0) AS unfolded_age_seconds,
+               journal_rows_1h
+          FROM loro.stat_bindings
+      predicate_query: "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_loro')"
+      target_databases: ["*"]
+      metrics:
+        - relation: { usage: LABEL, description: "Bound table" }
+        - doc_column: { usage: LABEL, description: "Document column" }
+        - mode: { usage: LABEL, description: "checkpoint or journal" }
+        - est_documents: { usage: GAUGE, description: "Estimated rows (pg_class.reltuples)" }
+        - table_bytes: { usage: GAUGE, description: "Heap bytes" }
+        - toast_bytes: { usage: GAUGE, description: "TOAST bytes (document bodies)" }
+        - unfolded_appends: { usage: GAUGE, description: "Journal-mode appends not yet folded" }
+        - unfolded_age_seconds: { usage: GAUGE, description: "Age of the oldest unfolded append" }
+        - journal_rows_1h: { usage: GAUGE, description: "Journal rows written in the last hour" }

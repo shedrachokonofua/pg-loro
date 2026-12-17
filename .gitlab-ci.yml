@@ -1,0 +1,41 @@
+stages:
+  - test
+  - build
+
+include:
+  - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
+    inputs:
+      mode: branch-or-mr-tag
+  # The runtime stage runs the full qualification suite (tests/run_all.sh full) during the
+  # build, so an image is only pushed if every suite passes against the image itself.
+  - component: $CI_SERVER_FQDN/so/ci-templates/image@1
+    inputs:
+      job_name: pg-loro-19
+      stage: build
+      branch_tag: '19.0'
+      build_args: |
+        PG_MAJOR=19
+      digest_var: PG_LORO_IMAGE
+      needs:
+        - lint
+      rules:
+        - if: '$CI_COMMIT_TAG'
+        - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_PIPELINE_SOURCE == "merge_request_event"'
+          changes:
+            - Cargo.toml
+            - Cargo.lock
+            - Dockerfile
+            - .dockerignore
+            - pg_loro.control
+            - src/**/*
+            - sql/**/*
+            - tests/**/*
+            - .gitlab-ci.yml
+
+lint:
+  stage: test
+  image: rust:1.99-slim-trixie
+  script:
+    - rustup component add rustfmt
+    - cargo fmt --check
+    - sh tests/check_unsafe.sh

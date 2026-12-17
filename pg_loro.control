@@ -1,5 +1,5 @@
-comment = 'Experimental Loro snapshot and update primitives'
-default_version = '0.0.1'
+comment = 'Loro CRDT documents: merge, sync, history, branching, projections and change feeds inside PostgreSQL'
+default_version = '0.1.0'
 module_pathname = '$libdir/pg_loro'
 relocatable = false
 schema = 'loro'

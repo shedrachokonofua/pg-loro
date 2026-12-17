@@ -1,0 +1,225 @@
+//! `loro.journal`: the committed change feed and journal-mode appends.
+//!
+//! * `commit` rows are written by the binding trigger: the exact Loro update between the
+//!   old and new row version, so observers (agents, SSE fan-out, pg-stream/CDC) receive
+//!   only committed changes in commit order of their sequence.
+//! * `append` rows are written by `loro.append()` for hot documents: an update costs one
+//!   small insert (WAL ≈ update size) instead of rewriting the checkpoint. Readers use
+//!   `loro.current(doc)`; maintenance folds appends into the row (`loro.fold`).
+use crate::doc::{Doc, limit};
+use crate::error::{Code, OrFail};
+use crate::guc;
+use crate::metrics::{M, Phase, Timer, add};
+use pgrx::prelude::*;
+use pgrx::{JsonB, Uuid};
+
+pub fn actor_setting() -> Option<String> {
+    guc::ACTOR
+        .get()
+        .and_then(|c| c.into_string().ok())
+        .filter(|s| !s.is_empty())
+}
+
+thread_local! {
+    static OWNER: std::cell::Cell<Option<pg_sys::Oid>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` as the owner of loro.journal, like PostgreSQL's RI triggers do. Callers can
+/// therefore not write the journal directly; only the trigger and loro.append can.
+/// PostgreSQL restores the user id on error (transaction/subtransaction abort).
+fn as_owner<R>(f: impl FnOnce() -> R) -> R {
+    let owner = OWNER.with(|c| {
+        c.get().unwrap_or_else(|| {
+            let o = Spi::get_one::<pg_sys::Oid>(
+                "SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'loro.journal'::regclass",
+            )
+            .ok()
+            .flatten()
+            .or_fail(Code::Internal, "loro.journal is missing");
+            c.set(Some(o));
+            o
+        })
+    });
+    let mut uid = pg_sys::Oid::INVALID;
+    let mut ctx: i32 = 0;
+    // SAFETY: plain FFI calls on backend-local state, used exactly as PostgreSQL's own
+    // RI triggers do; `owner` is a valid role oid read from pg_class above.
+    unsafe {
+        pg_sys::GetUserIdAndSecContext(&mut uid, &mut ctx);
+        pg_sys::SetUserIdAndSecContext(owner, ctx | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32);
+    }
+    let r = f();
+    // SAFETY: restores the values read above.
+    unsafe { pg_sys::SetUserIdAndSecContext(uid, ctx) };
+    r
+}
+
+pub fn insert(
+    doc_id: [u8; 16],
+    relation: Option<pg_sys::Oid>,
+    kind: &str,
+    update: &[u8],
+    from_version: &[u8],
+    to_version: &[u8],
+    actor: Option<String>,
+    paths: Vec<String>,
+    notify: bool,
+) -> i64 {
+    let seq: i64 = as_owner(|| Spi::get_one_with_args::<i64>(
+        "INSERT INTO loro.journal(doc_id, relation, kind, update, from_version, to_version, actor, paths)
+         VALUES ($1, $2::oid::regclass, $3, $4, $5, $6, coalesce($7, session_user::text), $8) RETURNING seq",
+        &[
+            Uuid::from_bytes(doc_id).into(),
+            relation.map(|o| o.to_u32() as i64).into(),
+            kind.into(),
+            update.into(),
+            from_version.into(),
+            to_version.into(),
+            actor.into(),
+            paths.into(),
+        ],
+    ))
+    .or_fail(Code::Internal, "journal insert failed")
+    .or_fail(Code::Internal, "journal insert returned nothing");
+    add(M::JournalRows, 1);
+    if notify {
+        // Delivered by PostgreSQL only if the transaction commits.
+        Spi::run_with_args(
+            "SELECT pg_notify('loro', json_build_object('doc_id', $1::uuid, 'seq', $2::bigint, 'kind', $3::text)::text)",
+            &[Uuid::from_bytes(doc_id).into(), seq.into(), kind.into()],
+        )
+        .or_fail(Code::Internal, "notify failed");
+        add(M::Notifications, 1);
+    }
+    seq
+}
+
+pub fn mark_folded(doc_id: [u8; 16], upto: i64) {
+    as_owner(|| {
+        Spi::run_with_args(
+            "UPDATE loro.journal SET kind = 'folded' WHERE doc_id = $1 AND kind = 'append' AND seq <= $2",
+            &[Uuid::from_bytes(doc_id).into(), upto.into()],
+        )
+    })
+    .or_fail(Code::Internal, "cannot mark folded updates");
+}
+
+/// Import unfolded appends for this document; returns how many were applied.
+pub fn fold_into(d: &mut Doc) -> usize {
+    let t = Timer::start();
+    let id = Uuid::from_bytes(d.env.doc_id);
+    let rows: Vec<(i64, Vec<u8>)> = Spi::connect(|c| {
+        c.select(
+            "SELECT seq, update FROM loro.journal
+             WHERE doc_id = $1 AND kind = 'append' AND seq > $2 ORDER BY seq",
+            None,
+            &[id.into(), d.env.folded_seq.into()],
+        )
+        .map(|tab| {
+            tab.map(|r| {
+                (
+                    r.get::<i64>(1).ok().flatten().unwrap_or(0),
+                    r.get::<Vec<u8>>(2).ok().flatten().unwrap_or_default(),
+                )
+            })
+            .collect()
+        })
+    })
+    .or_fail(Code::Internal, "journal read failed");
+    let n = rows.len();
+    if n == 0 {
+        return 0;
+    }
+    let blobs: Vec<Vec<u8>> = rows.iter().map(|(_, u)| u.clone()).collect();
+    d.doc
+        .import_batch(&blobs)
+        .or_fail(Code::Corrupt, "cannot fold journal updates");
+    d.env.folded_seq = rows.last().map(|(s, _)| *s).unwrap_or(d.env.folded_seq);
+    add(M::FoldedUpdates, n as u64);
+    t.done(Phase::Fold, blobs.iter().map(Vec::len).sum());
+    n
+}
+
+/// Journal-mode write: record an update without rewriting the row.
+///
+/// Authorization: the caller must be able to lock the target row `FOR KEY SHARE`
+/// in `relation`, i.e. hold UPDATE privilege and pass the table's UPDATE RLS policies.
+#[pg_extern(volatile)]
+fn loro_append(
+    relation: pg_sys::Oid,
+    doc_id: Uuid,
+    update: &[u8],
+    actor: default!(Option<&str>, "NULL"),
+) -> i64 {
+    limit(update.len(), guc::max_update_bytes(), "update");
+    let m = loro::LoroDoc::decode_import_blob_meta(update, true)
+        .or_fail(Code::Corrupt, "invalid Loro blob");
+    if !matches!(m.mode, loro::EncodedBlobMode::Updates) {
+        crate::error::fail(Code::Invalid, "append takes Loro updates, not snapshots");
+    }
+    let col = Spi::get_one_with_args::<String>(
+        "SELECT doc_column::text FROM loro.bindings WHERE relation = $1::oid::regclass AND mode = 'journal' LIMIT 1",
+        &[(relation.to_u32() as i64).into()],
+    )
+    .ok()
+    .flatten()
+    .or_fail(Code::State, "relation has no journal-mode pg_loro binding");
+    let found = Spi::get_one_with_args::<bool>(
+        &format!(
+            "SELECT true FROM {} WHERE loro.doc_id({}) = $1 FOR KEY SHARE",
+            Spi::get_one_with_args::<String>(
+                "SELECT $1::oid::regclass::text",
+                &[(relation.to_u32() as i64).into()]
+            )
+            .ok()
+            .flatten()
+            .or_fail(Code::Internal, "relation name"),
+            pgrx::spi::quote_identifier(&col)
+        ),
+        &[doc_id.into()],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+    if !found {
+        crate::error::fail(
+            Code::Forbidden,
+            "no such document visible for update in that relation",
+        );
+    }
+    let actor = actor.map(str::to_string).or_else(actor_setting);
+    insert(
+        *doc_id.as_bytes(),
+        Some(relation),
+        "append",
+        update,
+        &crate::doc::encode_vv(&m.partial_start_vv),
+        &crate::doc::encode_vv(&m.partial_end_vv),
+        actor,
+        vec![],
+        true,
+    )
+}
+
+/// Current state including unfolded appends (read path for journal mode).
+#[pg_extern(stable)]
+fn loro_current(doc: &[u8]) -> Vec<u8> {
+    let mut d = Doc::open(doc);
+    if fold_into(&mut d) == 0 {
+        return doc.to_vec();
+    }
+    d.save()
+}
+
+/// Fold appends into the checkpoint: `UPDATE t SET doc = loro.fold(doc) WHERE ...`.
+#[pg_extern(volatile)]
+fn loro_fold(doc: &[u8]) -> Vec<u8> {
+    loro_current(doc)
+}
+
+#[pg_extern(stable)]
+fn loro_current_jsonb(doc: &[u8]) -> JsonB {
+    let mut d = Doc::open(doc);
+    fold_into(&mut d);
+    JsonB(d.projection())
+}

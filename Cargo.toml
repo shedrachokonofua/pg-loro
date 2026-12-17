@@ -1,18 +1,27 @@
 [package]
 name = "pg-loro"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 publish = false
 
 [lib]
 name = "pg_loro"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "lib"]
 
 [features]
 default = ["pg19"]
 pg19 = ["pgrx/pg19"]
+# Referenced by pgrx macros; this extension targets PG19 only.
+pg13 = []
+pg14 = []
+pg15 = []
+pg16 = []
+pg17 = []
+pg18 = []
 
 [dependencies]
-loro = "=1.21.1"
+loro = { version = "=1.21.1", features = ["jsonpath"] }
 pgrx = { version = "=0.19.5", default-features = false }
 serde_json = "1"
+thiserror = "2"
+getrandom = "0.3"

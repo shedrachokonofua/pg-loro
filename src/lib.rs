@@ -23,6 +23,7 @@ mod journal;
 mod metrics;
 mod patch;
 mod paths;
+mod projection;
 mod worker;
 
 #[pg_guard]

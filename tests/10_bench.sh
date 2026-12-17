@@ -37,6 +37,10 @@ INSERT INTO sizes VALUES ('small', mkdoc(10)), ('medium', mkdoc(300)), ('large',
 ALTER TABLE sizes ADD behind bytea, ADD upd bytea;
 UPDATE sizes SET behind = loro.version(doc), doc = loro.patch(doc, '{"op":"set","path":"findings/last","value":1}', 'agent:1');
 UPDATE sizes SET upd = loro.diff(loro.patch(doc, '{"op":"set","path":"client/x","value":1}', 'client'), loro.version(doc));
+-- bound: the same documents in a binding (projection + version columns)
+CREATE TABLE bound (name text PRIMARY KEY, doc bytea NOT NULL, data jsonb, version bytea);
+SELECT FROM loro.attach('bound', 'doc', 'data', 'version');
+INSERT INTO bound SELECT name, doc FROM sizes;
 
 -- time `sql` RUNS times, $1 = the size name; median and p95 in microseconds. Documents are
 -- read from the table as stored (TOASTed), like an application would.
@@ -78,12 +82,14 @@ row() {
 row "loro.version (header only)"            'SELECT loro.version(doc) FROM sizes WHERE name = $1'
 row "loro.to_jsonb (decode + project)"      'SELECT loro.to_jsonb(doc) FROM sizes WHERE name = $1'
 row "loro.patch set 1 field (decode+edit+encode)" 'SELECT loro.patch(doc, $j${"op":"set","path":"findings/hot","value":1}$j$, $a$agent:0$a$) FROM sizes WHERE name = $1'
+row "UPDATE bound row: patch 1 field (+ trigger, projection)" 'UPDATE bound SET doc = loro.patch(doc, jsonb_build_object($k$op$k$,$k$set$k$,$k$path$k$,$k$findings/hot$k$,$k$value$k$,random()), $a$agent:0$a$) WHERE name = $1'
 row "loro.patch text_set on one block"      'SELECT loro.patch(doc, jsonb_build_object($k$op$k$,$k$text_set$k$,$k$path$k$,$k$summary$k$,$k$text$k$,$k$new summary$k$), $a$agent:0$a$) FROM sizes WHERE name = $1'
 row "loro.apply 1 client update"            'SELECT loro.apply(doc, upd) FROM sizes WHERE name = $1'
 row "loro.diff for a client 1 change behind" 'SELECT loro.diff(doc, behind) FROM sizes WHERE name = $1'
 row "loro.sync for a client 1 change behind" 'SELECT update FROM sizes, loro.sync(doc, behind) WHERE name = $1'
 row "loro.changes (full history)"           'SELECT count(*) FROM sizes, loro.changes(doc) WHERE name = $1' 20
 row "loro.tree (all blocks as rows)"        'SELECT count(*) FROM sizes, loro.tree(doc, $t$blocks$t$) WHERE name = $1' 50
+row "loro.repack (rebuild the change store)" 'SELECT loro.repack(doc) FROM sizes WHERE name = $1' 20
 row "loro.compact (drop all history)"       'SELECT loro.compact(doc) FROM sizes WHERE name = $1' 20
 
 echo

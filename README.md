@@ -193,7 +193,7 @@ A client keeps its own Loro document and talks to SQL through any transport the 
 
 - normalizes raw Loro blobs into envelopes and assigns a document id;
 - enforces `max_document_bytes` and the `allowed_roots` allow-list (`23514`);
-- writes the projection and version columns;
+- writes the projection and version columns. The projection is updated in place: only the subtrees the write changed are recomputed and spliced into the previous projection with `jsonb_set`. Anything it cannot prove correct falls back to a full rebuild;
 - journals the committed delta with its changed paths and writers, and sends `NOTIFY loro`;
 - skips all work when the document did not change (same id, version, pending and fold position).
 
@@ -201,10 +201,12 @@ A client keeps its own Loro document and talks to SQL through any transport the 
 
 **Journal mode** (`mode => 'journal'`) is for hot documents. A write is `loro.append(relation, doc_id, update)`: one small journal insert, with no row rewrite. Reads use `loro.current(doc)` or `loro.current_jsonb(doc)`, which merge the unfolded appends. Maintenance folds appends into the row once `pg_loro.fold_threshold` of them have accumulated or the oldest is a minute old. Until then, the projection column reflects the last fold.
 
-| Medium document (135 KB), one-field edit | Checkpoint | Journal |
+| Medium document (127 KB), one-field edit | Checkpoint | Journal |
 | --- | ---: | ---: |
-| WAL per write | 192 KB | 1–7 KB |
-| 16 clients on one document | 116 tx/s (row lock serializes) | 9,089 tx/s |
+| WAL per write | 188 KB | 1–7 KB |
+| 16 clients on one document | 296 tx/s (row lock serializes) | 9,675 tx/s |
+
+On the large benchmark document (1.3 MB), a checkpoint-mode `UPDATE` that patches one field takes 12.6 ms, against 7.0 ms for `loro.patch` alone. Before the in-place projection it took 57 ms ([BENCHMARKS](docs/BENCHMARKS.md#write-path-where-the-time-goes)).
 
 Appends require the same right as an update: the caller must be able to lock the source row `FOR KEY SHARE`, which needs `UPDATE` privilege and update RLS.
 
@@ -227,19 +229,19 @@ All limits raise `54000` before work is done, unless noted:
 - version vectors and frontiers: `max_version_size`, 256 kB;
 - per-lineage actors: `max_actors`, 1024.
 
-Each open document runs under a Loro memory budget (`pg_loro.memory_budget`, 256 MB), and all memory is freed at the end of each call. A 1.3 MB document with 3,000 changes peaks at 50 MB backend RSS across `to_jsonb`, `compact`, `changes` and `tree`.
+Each open document runs under a Loro memory budget (`pg_loro.memory_budget`, 256 MB), and its memory is freed at the end of each call, with one exception. Each backend keeps the last document it wrote, or that its binding trigger read, decoded for reuse. It does so only for documents up to `pg_loro.decode_cache_size` (16 MB of envelope; 0 disables), and only one at a time. The binding trigger reuses the document `loro.patch` just encoded, and the next write to the same row reuses the trigger's. The entry is keyed by the exact envelope bytes, so a hit is correct whatever happened in between. A 1.3 MB document with 3,000 changes peaks at 47 MB backend RSS across `to_jsonb`, `compact`, `changes` and `tree`.
 
-Header reads (`loro.version`, `loro.doc_id`, `loro.frontiers`, `loro.parent_id`) read only a slice of the value. The envelope keeps its small sections first, and PostgreSQL detoasts just the prefix. That takes 96 µs on a 1.3 MB document, against 43 ms for a full decode.
+Header reads (`loro.version`, `loro.doc_id`, `loro.frontiers`, `loro.parent_id`) read only a slice of the value. The envelope keeps its small sections first, and PostgreSQL detoasts just the prefix. That takes 88 µs on a 1.3 MB document, against 29 ms for a full decode and projection.
 
-Compaction replaces history before a point with a shallow snapshot. State is unchanged, and the document and its clients keep syncing. `loro.compact(doc)` drops all history, `loro.compact_history(doc, interval '7 days')` keeps a window, and `loro.maintain()` compacts documents above `pg_loro.compact_threshold`. In the worker test a 335 KB document compacts to 1–7 KB. A client older than the compacted history gets a snapshot from `loro.sync`. History requests before the shallow root raise `55000`.
+Compaction replaces history before a point with a shallow snapshot. State is unchanged, and the document and its clients keep syncing. `loro.compact(doc)` drops all history, `loro.compact_history(doc, interval '7 days')` keeps a window, and `loro.maintain()` compacts documents above `pg_loro.compact_threshold`. In the worker test a 335 KB document compacts to 1–7 KB. `loro.repack(doc)` keeps all history and only rebuilds Loro's change store. A document written one transaction at a time stores each change in its own block, and repacking makes it about 6% smaller and its decode-bound operations 1.3–1.7× faster (see [BENCHMARKS](docs/BENCHMARKS.md#document-shape-and-lororepack)). A client older than the compacted history gets a snapshot from `loro.sync`. History requests before the shallow root raise `55000`.
 
 ## Telemetry
 
-Counters and per-phase latency histograms are kept in shared memory when the library is preloaded, so they cover the whole cluster. Otherwise they are per backend. The histograms cover nine phases: open, merge, save, projection, patch, trigger, sync, compact and fold.
+Counters and per-phase latency histograms are kept in shared memory when the library is preloaded, so they cover the whole cluster. Otherwise they are per backend. The histograms cover eleven phases: open, merge, save, projection, patch, trigger, sync, compact, fold, jsonb (building and splicing `jsonb` values) and journal (exporting the delta and writing the journal row).
 
 | View | Content |
 | --- | --- |
-| `loro.stat_counters` | 22 counters, including `patches`, `patch_ops`, `stale_checks`, `stale_rejections`, `forbidden_rejections`, `sync_bytes`, `journal_rows`, `notifications`, `folded_updates`, `compaction_bytes_saved`, `slow_operations` and `errors` |
+| `loro.stat_counters` | 25 counters, including `projections_incremental`, `projections_full`, `doc_cache_hits`, `patches`, `patch_ops`, `stale_checks`, `stale_rejections`, `forbidden_rejections`, `sync_bytes`, `journal_rows`, `notifications`, `folded_updates`, `compaction_bytes_saved`, `slow_operations` and `errors` |
 | `loro.stat_latencies` | per phase: calls, total, mean, p50/p95/p99 (bucket bounds), max, 15-bucket histogram (10 µs – 500 ms, +Inf) |
 | `loro.stat_bindings` | per binding: estimated documents, heap and TOAST bytes, unfolded appends and their age, journal rows in the last hour |
 | `loro.stat_metrics` | all of the above as `(name, labels, value)` with Prometheus conventions (`_total`, `_bucket{le}`, `_sum`, `_count`) |
@@ -315,6 +317,7 @@ All functions live in schema `loro`. Documents are `bytea` envelopes. Raw Loro s
 | `changed_paths(doc, since)` / `changed_roots(doc, since)` | what was written after a version |
 | `stale_paths(doc, read_version, update)` | preview of the `40001` check |
 | `compact(doc, keep_from = NULL)` / `compact_history(doc, keep interval)` | shallow snapshot |
+| `repack(doc)` | same document with its change store rebuilt into full blocks: smaller and faster to decode |
 
 ### Bindings, journal and maintenance
 
@@ -380,6 +383,8 @@ All functions live in schema `loro`. Documents are `bytea` envelopes. Raw Loro s
 | `pg_loro.max_actors` | 1024 | superuser | server-side actors per lineage |
 | `pg_loro.actor` | (empty) | user | committing identity on journal rows (defaults to `session_user`) |
 | `pg_loro.stale_detail` | on | user | include paths in `40001` details |
+| `pg_loro.incremental_projection` | on | user | update binding projections in place (off: full rebuild per write) |
+| `pg_loro.decode_cache_size` | 16MB | user | largest document a backend keeps decoded between calls (0 disables) |
 | `pg_loro.log_min_duration` | 250ms | superuser | slow-operation log threshold (-1 disables) |
 | `pg_loro.compact_threshold` | 8MB | sighup | maintenance compacts larger documents |
 | `pg_loro.compact_keep_hours` | 168 | sighup | history kept by maintenance compaction; journal retention is at least 1 h |

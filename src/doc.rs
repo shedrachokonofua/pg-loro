@@ -3,7 +3,7 @@ use crate::envelope::{Envelope, FLAG_SHALLOW, Header, is_envelope};
 use crate::error::{Code, OrFail, fail};
 use crate::guc;
 use crate::metrics;
-use loro::{EncodedBlobMode, ExportMode, Frontiers, LoroDoc, MemoryBudget, ToJson, VersionVector};
+use loro::{EncodedBlobMode, ExportMode, Frontiers, LoroDoc, MemoryBudget, VersionVector};
 
 pub fn limit(n: usize, max: usize, what: &str) {
     if n > max {
@@ -22,6 +22,13 @@ pub struct Doc {
 
 fn budgeted() -> LoroDoc {
     let d = LoroDoc::new();
+    configure(&d);
+    d
+}
+
+/// The settings every pg_loro document runs with, whatever created it (decode, fork,
+/// compaction): a document handed out by the decode cache must behave like a decoded one.
+fn configure(d: &LoroDoc) {
     d.set_memory_budget(MemoryBudget {
         max_doc_bytes: Some(guc::memory_budget()),
         max_import_blob_bytes: Some(guc::max_doc_bytes()),
@@ -31,7 +38,6 @@ fn budgeted() -> LoroDoc {
     d.set_record_timestamp(true);
     // Roots always exist in Loro; hide empty ones so projections only show real content.
     d.set_hide_empty_root_containers(true);
-    d
 }
 
 fn meta(b: &[u8]) -> loro::ImportBlobMetadata {
@@ -53,6 +59,29 @@ fn reclaim(d: &LoroDoc) {
             ),
         );
     }
+}
+
+thread_local! {
+    /// The last document this backend saved or finished reading, with its exact envelope
+    /// bytes. `Doc::open` of the same bytes takes it instead of decoding: the state is a
+    /// function of the bytes, so a hit is valid whatever happened in between (other
+    /// writers, rollbacks). One entry; `open` takes it out, so it is never shared.
+    static CACHE: std::cell::RefCell<Option<(Vec<u8>, Doc)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_cached(b: &[u8]) -> Option<Doc> {
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if guc::decode_cache_bytes() == 0 {
+            // Disabled since the entry was stored: free it.
+            *c = None;
+            return None;
+        }
+        match c.as_ref() {
+            Some((k, _)) if k.as_slice() == b => c.take().map(|(_, d)| d),
+            _ => None,
+        }
+    })
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -94,6 +123,10 @@ impl Doc {
     /// Open an envelope or a raw Loro snapshot / update blob.
     pub fn open(b: &[u8]) -> Doc {
         limit(b.len(), guc::max_doc_bytes(), "document");
+        if let Some(d) = take_cached(b) {
+            metrics::add(metrics::M::DocCacheHits, 1);
+            return d;
+        }
         let t = metrics::Timer::start();
         let out = if is_envelope(b) {
             let env = Envelope::decode(b);
@@ -146,6 +179,27 @@ impl Doc {
         st
     }
 
+    /// The same document (history, state, pending updates, envelope) with its change store
+    /// rebuilt. Each write to a freshly decoded document adds its change as a new block of
+    /// the change store; importing all updates into a new document packs them into full
+    /// blocks, which makes the snapshot smaller and faster to decode and export.
+    pub fn repacked(self) -> Doc {
+        let mode = if self.doc.is_shallow() {
+            ExportMode::ShallowSnapshot(std::borrow::Cow::Owned(self.doc.shallow_since_frontiers()))
+        } else {
+            ExportMode::all_updates()
+        };
+        let bytes = self
+            .doc
+            .export(mode)
+            .or_fail(Code::Internal, "cannot export document history");
+        let doc = budgeted();
+        import(&doc, &bytes);
+        if !self.env.pending.is_empty() {
+            import(&doc, &self.env.pending);
+        }
+        Doc { doc, env: self.env }
+    }
     pub fn version(&self) -> VersionVector {
         self.doc.oplog_vv()
     }
@@ -178,18 +232,32 @@ impl Doc {
         let out = self.env.encode();
         limit(out.len(), guc::max_doc_bytes(), "document");
         metrics::record_save(out.len(), t);
+        if out.len() <= guc::decode_cache_bytes() {
+            self.keep(out.clone());
+        }
         out
     }
 
-    pub fn projection(&self) -> serde_json::Value {
+    /// Keep this decoded document for the next `open` of exactly these bytes in this
+    /// backend: the binding trigger right after a write, or the next write to the same row.
+    /// Only documents up to `pg_loro.decode_cache_size` are kept, so a backend holds at
+    /// most one decoded document of bounded size between calls; a new entry replaces
+    /// (and frees) the previous one.
+    pub fn keep(self, bytes: Vec<u8>) {
+        if is_envelope(&bytes) && bytes.len() <= guc::decode_cache_bytes() {
+            configure(&self.doc);
+            CACHE.with(|c| *c.borrow_mut() = Some((bytes, self)));
+        }
+    }
+
+    /// The document as jsonb, built from JSON text in one pass. The size limit applies to
+    /// the text before PostgreSQL parses it.
+    pub fn projection(&self) -> crate::projection::RawJsonb {
         let t = metrics::Timer::start();
-        let j = self.doc.get_deep_value().to_json_value();
-        let n = serde_json::to_vec(&j)
-            .or_fail(Code::Internal, "cannot serialize projection")
-            .len();
-        limit(n, guc::max_projection_bytes(), "JSON projection");
-        metrics::record_projection(n, t);
-        j
+        let text = crate::projection::json_text(&self.doc.get_deep_value());
+        limit(text.len(), guc::max_projection_bytes(), "JSON projection");
+        metrics::record_projection(text.len(), t);
+        crate::projection::text_to_jsonb(text)
     }
 
     /// Server-side writer peer for an actor. Stable per (document lineage, actor) so

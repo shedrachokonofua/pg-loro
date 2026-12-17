@@ -39,7 +39,7 @@ When a patch writes `findings/latency/p99` and `findings/latency` does not exist
 
 CRDT convergence is mechanical: two concurrent rewrites of a sentence produce an interleaving neither writer intended. Agents need what optimistic concurrency gives a relational row: fail if what I read has changed. The check compares containers. For an incoming change it collects the containers the change writes. For the changes the document gained after the writer's `read_version`, it collects the containers those changes wrote or deleted. A non-empty intersection raises `40001` and names the paths.
 
-Containers are a deliberate granularity. They match how applications structure documents: one text per field, one map per object, one tree node per block. They need no op-level inspection, and the error tells the writer which part of the document to re-read. Finer granularity, by map key or text range, is possible later without changing the API.
+Maps and trees are compared at a finer grain: a map write conflicts only on the same key, and a tree write only on the same node. Other containers (text, lists, counters) are compared whole. This matches how applications structure documents: one text per field, one map per object, one tree node per block. The error tells the writer which part of the document to re-read. Text-range granularity is possible later without changing the API.
 
 ## Projection
 
@@ -50,6 +50,18 @@ The JSON projection is written by the trigger into an ordinary column, not a gen
 - applications index, publish and replicate the projection like any column.
 
 The binding trigger is named `_a_loro_<column>` so it sorts before other `BEFORE` triggers, including pg_lattice's `_lat_tg*`.
+
+A full projection costs O(document): decoding, building Loro's deep value, and converting it to `jsonb`. On the 1.3 MB benchmark document that is about 30 ms, most of a write. So the trigger updates the previous row's projection instead:
+
+1. It lists the containers the write changed, from the oplog between the old and new versions. The journal needs the same list.
+2. For each container, it walks up to the nearest ancestor reachable from a root through map keys only. That ancestor is the smallest subtree whose JSON is known to have changed and can be addressed by a `jsonb` path.
+3. It keeps only the shallowest of nested paths, recomputes each subtree's value, and splices it into the old projection with `jsonb_set`. When a root became empty (empty roots are hidden), it uses `jsonb_delete_path` instead.
+
+The splice is used only when the old projection is known to be this binding's projection of the old version. That means the same document id, a projection that is present and that the statement did not assign (the datum is byte-identical to OLD), and, for shallow documents, an old version at or past the shallow root. In every other case, and whenever a path's parent is missing from the old JSON, the trigger builds the full projection. `tests/sql/07_projection.sql` checks the result against a full projection after each of 400 random writes, covering every op kind, concurrent merges, and roots emptied and recreated. `pg_loro.incremental_projection = off` disables the splice.
+
+The splice still costs O(projection) inside PostgreSQL, because `jsonb_set` rebuilds the value: 3.5 ms for 1.1 MB. Avoiding that would take a projection split across rows. That is the same structural change as sub-document storage, and it is not implemented.
+
+**Decode cache.** A write decodes the document twice: once in `loro.patch`, and once in the binding trigger that receives the patch's output. Each backend therefore keeps the last document it encoded or that its trigger read, together with the exact envelope bytes it corresponds to. `Doc::open` of byte-identical input takes the cached document instead of decoding. Because the state is a function of the bytes, a hit is correct whatever happened in between: other writers, rollbacks, other documents. Only one entry is kept, and only for envelopes up to `pg_loro.decode_cache_size`. A hit also keeps the document's change store packed (see `loro.repack`).
 
 ## Journal
 
@@ -77,7 +89,7 @@ Loro allocates in Rust, outside PostgreSQL memory contexts, so pg_loro bounds Lo
 
 - every input is checked against a size limit before decoding;
 - each open document runs under a Loro memory budget;
-- every document is dropped before its function returns.
+- every document is dropped before its function returns, except the one decoded document a backend may keep for reuse (bounded by `pg_loro.decode_cache_size`).
 
 Rust panics are converted to PostgreSQL errors at the function boundary, so a Loro failure aborts the statement, not the backend.
 
@@ -93,12 +105,21 @@ Slow operations log one line, which pg_otel ships as an OTLP log.
 
 ## Unsafe code
 
-There are eight `unsafe` blocks, each with a `SAFETY` comment, and `tests/check_unsafe.sh` enforces that in CI:
+Every `unsafe` block has a `SAFETY` comment, and `tests/check_unsafe.sh` enforces that in CI. The blocks fall into two groups.
+
+PostgreSQL process plumbing:
 
 - reading `process_shared_preload_libraries_in_progress`;
 - reserving the GUC prefix;
 - defining the shared-memory lock;
 - getting and setting the user id and security context (journal owner, table owner);
 - three background-worker entry calls.
+
+Datums handled in place, where the safe pgrx conversions would copy or re-parse megabytes per write:
+
+- reading raw OLD/NEW attributes in the binding trigger, comparing them with `datumIsEqual`, and detoasting only a 64 KB slice of the OLD document for its header;
+- replacing the trigger's columns in one `heap_modify_tuple`;
+- building `jsonb` with `jsonb_in`, and splicing with `jsonb_set`, `jsonb_delete_path` and `jsonb #>` on a once-detoasted old projection;
+- returning such a `jsonb` datum from a function.
 
 Everything else is safe Rust over pgrx and Loro.

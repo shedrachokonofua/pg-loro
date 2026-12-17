@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-pub const COUNTERS: [&str; 22] = [
+pub const COUNTERS: [&str; 25] = [
     "open_bytes",
     "save_bytes",
     "merge_bytes",
@@ -33,6 +33,9 @@ pub const COUNTERS: [&str; 22] = [
     "reverts",
     "folded_updates",
     "slow_operations",
+    "projections_incremental",
+    "projections_full",
+    "doc_cache_hits",
 ];
 
 #[derive(Clone, Copy)]
@@ -59,9 +62,12 @@ pub enum M {
     Reverts,
     FoldedUpdates,
     SlowOps,
+    ProjectionsIncremental,
+    ProjectionsFull,
+    DocCacheHits,
 }
 
-pub const PHASES: [&str; 9] = [
+pub const PHASES: [&str; 11] = [
     "open",
     "merge",
     "save",
@@ -71,6 +77,8 @@ pub const PHASES: [&str; 9] = [
     "sync",
     "compact",
     "fold",
+    "jsonb",
+    "journal",
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +92,10 @@ pub enum Phase {
     Sync,
     Compact,
     Fold,
+    /// Converting projection values to jsonb datums and splicing them.
+    Jsonb,
+    /// Exporting the committed delta, rendering its paths and inserting the journal row.
+    Journal,
 }
 
 /// Upper bounds (µs) of histogram buckets; the last bucket is +Inf.
@@ -159,8 +171,8 @@ impl Hist {
 
 #[repr(C)]
 pub struct Telemetry {
-    counters: [AtomicU64; 22],
-    hists: [Hist; 9],
+    counters: [AtomicU64; COUNTERS.len()],
+    hists: [Hist; PHASES.len()],
     reset_at: AtomicU64,
 }
 

@@ -166,4 +166,37 @@ END $$;
 SELECT pg_temp.expect_error($$SELECT loro.diff(loro.compact(loro.patch(loro.patch(loro.new(),
   '{"op":"set","path":"a/b","value":1}', 'w'), '{"op":"set","path":"a/b","value":2}', 'w')), NULL)$$, '55000');
 
+-- Repack: same document (identity, version, history, state, pending), packed change store.
+-- Built "cold" (another document saved between patches, so each patch decodes from bytes),
+-- every change lands in its own block; repack packs them.
+DO $$
+DECLARE d bytea := loro.new(); r bytea; f bytea; i int; orphan bytea;
+BEGIN
+  FOR i IN 1..200 LOOP
+    d := loro.patch(d, jsonb_build_object('op','set','path','m/k' || i,'value', repeat('x', 40) || i), 'w' || (i % 3));
+    PERFORM loro.patch(loro.new(), '{"op":"set","path":"o/k","value":1}');
+  END LOOP;
+  -- a pending update (its dependency is missing) must survive
+  f := loro.patch(loro.fork(d), '{"op":"set","path":"p/a","value":1}', 'x');
+  orphan := loro.diff(loro.patch(f, '{"op":"set","path":"p/b","value":2}', 'x'), loro.version(f));
+  d := loro.apply(d, orphan);
+  r := loro.repack(d);
+  ASSERT loro.doc_id(r) = loro.doc_id(d) AND loro.version(r) = loro.version(d);
+  ASSERT loro.to_jsonb(r) = loro.to_jsonb(d);
+  ASSERT (SELECT count(*) FROM loro.changes(r)) = (SELECT count(*) FROM loro.changes(d));
+  ASSERT (loro.info(r)->>'pending_bytes')::int > 0, 'pending updates kept';
+  ASSERT octet_length(r) < octet_length(d), format('repacked %s >= %s', octet_length(r), octet_length(d));
+  -- a shallow (compacted) document repacks too
+  ASSERT loro.to_jsonb(loro.repack(loro.compact(d))) = loro.to_jsonb(d);
+END $$;
+-- Documents built by compaction behave like decoded ones (empty roots stay hidden), also
+-- when a later call in the same backend reuses the decoded document.
+DO $$
+DECLARE d bytea;
+BEGIN
+  d := loro.patch(loro.patch(loro.new(), '{"op":"set","path":"a/b","value":1}'), '{"op":"delete","path":"a/b"}');
+  d := loro.compact(d);
+  ASSERT loro.to_jsonb(d) = '{}', loro.to_jsonb(d)::text;
+END $$;
+
 SELECT '02_merge_sync: ok';

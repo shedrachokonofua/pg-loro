@@ -7,6 +7,7 @@ const KB: i32 = 1024;
 pub static MAX_DOC_KB: GucSetting<i32> = GucSetting::<i32>::new(64 * KB);
 pub static MAX_UPDATE_KB: GucSetting<i32> = GucSetting::<i32>::new(8 * KB);
 pub static MAX_PENDING_KB: GucSetting<i32> = GucSetting::<i32>::new(4 * KB);
+pub static DECODE_CACHE_KB: GucSetting<i32> = GucSetting::<i32>::new(16 * KB);
 pub static MAX_PROJECTION_KB: GucSetting<i32> = GucSetting::<i32>::new(32 * KB);
 pub static MAX_VERSION_KB: GucSetting<i32> = GucSetting::<i32>::new(256);
 pub static MEMORY_BUDGET_MB: GucSetting<i32> = GucSetting::<i32>::new(256);
@@ -14,6 +15,7 @@ pub static MAX_ACTORS: GucSetting<i32> = GucSetting::<i32>::new(1024);
 pub static LOG_MIN_DURATION_MS: GucSetting<i32> = GucSetting::<i32>::new(250);
 pub static ACTOR: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 pub static STALE_CONTEXT: GucSetting<bool> = GucSetting::<bool>::new(true);
+pub static INCREMENTAL_PROJECTION: GucSetting<bool> = GucSetting::<bool>::new(true);
 
 pub static COMPACT_THRESHOLD_KB: GucSetting<i32> = GucSetting::<i32>::new(8 * KB);
 pub static COMPACT_KEEP_HOURS: GucSetting<i32> = GucSetting::<i32>::new(24 * 7);
@@ -33,6 +35,10 @@ pub fn max_doc_bytes() -> usize {
 }
 pub fn max_update_bytes() -> usize {
     kb(&MAX_UPDATE_KB)
+}
+pub fn decode_cache_bytes() -> usize {
+    // 0 disables the cache (kb() clamps to at least 1 kB for the limits).
+    DECODE_CACHE_KB.get().max(0) as usize * 1024
 }
 pub fn max_pending_bytes() -> usize {
     kb(&MAX_PENDING_KB)
@@ -91,6 +97,15 @@ pub fn init(preload: bool) {
         GucFlags::UNIT_KB,
     );
     int(
+        c"pg_loro.decode_cache_size",
+        c"Largest document a backend keeps decoded between calls (0 disables the cache).",
+        &DECODE_CACHE_KB,
+        0,
+        1024 * 1024,
+        GucContext::Userset,
+        GucFlags::UNIT_KB,
+    );
+    int(
         c"pg_loro.max_projection_size",
         c"Largest JSON projection materialized.",
         &MAX_PROJECTION_KB,
@@ -140,6 +155,14 @@ pub fn init(preload: bool) {
         c"Actor recorded on journal rows written by this session (default: session_user).",
         c"Set per transaction by brokers: SET LOCAL pg_loro.actor = 'agent:research-1'.",
         &ACTOR,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"pg_loro.incremental_projection",
+        c"Update binding projections in place from the previous row's projection.",
+        c"When off, every write rebuilds the projection from the whole document.",
+        &INCREMENTAL_PROJECTION,
         GucContext::Userset,
         GucFlags::default(),
     );

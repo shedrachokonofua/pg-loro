@@ -8,6 +8,7 @@ use crate::error::{Code, OrFail, fail};
 use crate::guc;
 use crate::metrics::{M, Timer, add};
 use crate::paths::{self, OnStale};
+use crate::projection::RawJsonb;
 use loro::{ExportMode, Frontiers, LoroDoc, ToJson, VersionVector};
 use pgrx::prelude::*;
 use pgrx::{JsonB, Uuid};
@@ -356,18 +357,18 @@ fn loro_includes(doc: &[u8], version: &[u8]) -> bool {
 // ---------------------------------------------------------------- reads
 
 #[pg_extern(immutable, parallel_safe)]
-fn loro_to_jsonb(doc: &[u8]) -> JsonB {
-    JsonB(Doc::open(doc).projection())
+fn loro_to_jsonb(doc: &[u8]) -> RawJsonb {
+    Doc::open(doc).projection()
 }
 
 #[pg_extern(immutable, parallel_safe)]
-fn loro_to_jsonb_at(doc: &[u8], version: &[u8]) -> JsonB {
+fn loro_to_jsonb_at(doc: &[u8], version: &[u8]) -> RawJsonb {
     let d = Doc::open(doc);
     let f = to_frontiers(&d.doc, version);
     d.doc
         .checkout(&f)
         .or_fail(Code::State, "version is not in this document's history");
-    JsonB(d.projection())
+    d.projection()
 }
 
 /// Value at a path: `root/key`, `list/0`, `tree/<node-id>/field`.
@@ -710,6 +711,19 @@ fn loro_compact(doc: &[u8], keep_from: default!(Option<&[u8]>, "NULL")) -> Vec<u
     compact_doc(d, &f, doc.len())
 }
 
+/// Rebuild the change store: same history, state, version and identity, packed blocks.
+#[pg_extern(volatile, parallel_safe)]
+fn loro_repack(doc: &[u8]) -> Vec<u8> {
+    let t = Timer::start();
+    let out = Doc::open(doc).repacked().save();
+    add(
+        M::CompactionSaved,
+        doc.len().saturating_sub(out.len()) as u64,
+    );
+    t.done(crate::metrics::Phase::Compact, out.len());
+    out
+}
+
 /// Keep only history newer than `keep` (e.g. interval '7 days').
 #[pg_extern(volatile)]
 fn loro_compact_older_than(doc: &[u8], cutoff_epoch: i64) -> Vec<u8> {
@@ -824,6 +838,8 @@ fn loro_status() -> JsonB {
         "max_pending_bytes": guc::max_pending_bytes(),
         "max_projection_bytes": guc::max_projection_bytes(),
         "memory_budget_bytes": guc::memory_budget(),
+        "decode_cache_bytes": guc::decode_cache_bytes(),
+        "incremental_projection": guc::INCREMENTAL_PROJECTION.get(),
         "worker_enabled": guc::WORKER_ENABLED.get(),
     }))
 }

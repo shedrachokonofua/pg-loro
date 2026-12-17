@@ -95,6 +95,8 @@ After compaction:
 - `diff(doc, since)` raises `55000` for a `since` before the shallow root;
 - `sync(doc, v)` returns `snapshot_required = true` and a full shallow snapshot for such a `v`.
 
+`repack(doc)` returns the same document with Loro's change store rebuilt. `doc_id`, `parent_id`, `fork_base`, actors, `folded_seq`, version, frontiers, history (including the shallow root) and pending updates are unchanged, and so is `to_jsonb`. Only the snapshot bytes differ.
+
 ### 2.8 Bindings
 
 For a bound column, the binding trigger guarantees, on every inserted or updated row:
@@ -102,7 +104,7 @@ For a bound column, the binding trigger guarantees, on every inserted or updated
 1. The column holds an envelope (raw blobs are wrapped and given a `doc_id`).
 2. `octet_length(doc) ≤ max_document_bytes`, else `54000`.
 3. If `allowed_roots` is set, every root container written in this update is in it, else `23514`.
-4. The projection column equals `to_jsonb(doc)`, and the version column equals `version(doc)`.
+4. The projection column equals `to_jsonb(doc)`, and the version column equals `version(doc)`. This holds whether the projection was rebuilt or updated in place (`pg_loro.incremental_projection`). A value the statement wrote to either column is replaced.
 5. If journaling is enabled and the version advanced, exactly one `commit` row is inserted, with:
    - `update` = the Loro update from the old version to the new;
    - `from_version`, `to_version` = the canonical old and new versions;
@@ -153,7 +155,7 @@ Decoded documents run under `pg_loro.memory_budget`.
 | 2.4, 2.5 stale reads and paths | `tests/sql/03_stale_reads.sql`, `tests/sql/04_bindings.sql` |
 | 2.6 fork and merge | `tests/sql/02_merge_sync.sql`, `tests/interop.cjs` |
 | 2.7 compaction | `tests/sql/02_merge_sync.sql`, `tests/09_worker.sh`, `tests/interop.cjs` |
-| 2.8 bindings | `tests/sql/04_bindings.sql`, `tests/07_recovery.sh`, `tests/12_composition.sh` |
+| 2.8 bindings | `tests/sql/04_bindings.sql`, `tests/sql/07_projection.sql`, `tests/07_recovery.sh`, `tests/12_composition.sh` |
 | 2.9 journal mode | `tests/sql/05_journal_rls.sql`, `tests/09_worker.sh` |
 | 2.10 visibility | `tests/sql/05_journal_rls.sql` |
 | 3 limits | `tests/sql/01_values.sql`, `tests/sql/04_bindings.sql` |

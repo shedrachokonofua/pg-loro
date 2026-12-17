@@ -232,6 +232,9 @@ COMMENT ON FUNCTION loro.stale_paths(bytea, bytea, bytea) IS 'Paths the update w
 CREATE FUNCTION loro.compact(doc bytea, keep_from bytea DEFAULT NULL) RETURNS bytea
   AS 'MODULE_PATHNAME', 'loro_compact_wrapper' LANGUAGE C VOLATILE PARALLEL SAFE;
 COMMENT ON FUNCTION loro.compact(bytea, bytea) IS 'Shallow snapshot: drop history before keep_from (default: all history); state is unchanged';
+CREATE FUNCTION loro.repack(doc bytea) RETURNS bytea
+  AS 'MODULE_PATHNAME', 'loro_repack_wrapper' LANGUAGE C VOLATILE STRICT PARALLEL SAFE;
+COMMENT ON FUNCTION loro.repack(bytea) IS 'Rebuild the change store into full blocks: same history, state, version and identity; smaller and faster to decode';
 CREATE FUNCTION loro._compact_before(doc bytea, cutoff_epoch bigint) RETURNS bytea
   AS 'MODULE_PATHNAME', 'loro_compact_older_than_wrapper' LANGUAGE C VOLATILE STRICT PARALLEL SAFE;
 CREATE FUNCTION loro.compact_history(doc bytea, keep interval) RETURNS bytea

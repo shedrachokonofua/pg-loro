@@ -10,8 +10,9 @@ use crate::doc::{Doc, limit};
 use crate::error::{Code, OrFail};
 use crate::guc;
 use crate::metrics::{M, Phase, Timer, add};
+use crate::projection::RawJsonb;
+use pgrx::Uuid;
 use pgrx::prelude::*;
-use pgrx::{JsonB, Uuid};
 
 pub fn actor_setting() -> Option<String> {
     guc::ACTOR
@@ -278,8 +279,8 @@ fn loro_fold(doc: &[u8]) -> Vec<u8> {
 }
 
 #[pg_extern(stable)]
-fn loro_current_jsonb(doc: &[u8]) -> JsonB {
+fn loro_current_jsonb(doc: &[u8]) -> RawJsonb {
     let mut d = Doc::open(doc);
     fold_into(&mut d);
-    JsonB(d.projection())
+    d.projection()
 }

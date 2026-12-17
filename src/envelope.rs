@@ -143,6 +143,28 @@ impl<'a> Header<'a> {
             sections,
         }
     }
+    /// The header and every section but the snapshot (left empty) from a prefix of an
+    /// envelope; `None` if `b` is not an envelope or the prefix ends before the snapshot.
+    pub fn parse_prefix(b: &'a [u8]) -> Option<Header<'a>> {
+        if !is_envelope(b) || b[4] != FORMAT {
+            return None;
+        }
+        let mut sections: [&[u8]; SECTIONS] = [&[]; SECTIONS];
+        let mut at = HEADER;
+        for s in sections.iter_mut().take(S_SNAPSHOT) {
+            let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
+            at += 4;
+            *s = b.get(at..at + n)?;
+            at += n;
+        }
+        Some(Header {
+            flags: b[5],
+            doc_id: b[6..22].try_into().ok()?,
+            parent_id: b[22..38].try_into().ok()?,
+            folded_seq: i64::from_le_bytes(b[38..46].try_into().ok()?),
+            sections,
+        })
+    }
     pub fn snapshot(&self) -> &'a [u8] {
         self.sections[S_SNAPSHOT]
     }

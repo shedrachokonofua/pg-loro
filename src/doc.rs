@@ -4,6 +4,7 @@ use crate::error::{Code, OrFail, fail};
 use crate::guc;
 use crate::metrics;
 use loro::{EncodedBlobMode, ExportMode, Frontiers, LoroDoc, MemoryBudget, VersionVector};
+use std::borrow::Cow;
 
 pub fn limit(n: usize, max: usize, what: &str) {
     if n > max {
@@ -61,26 +62,39 @@ fn reclaim(d: &LoroDoc) {
     }
 }
 
-thread_local! {
-    /// The last document this backend saved or finished reading, with its exact envelope
-    /// bytes. `Doc::open` of the same bytes takes it instead of decoding: the state is a
-    /// function of the bytes, so a hit is valid whatever happened in between (other
-    /// writers, rollbacks). One entry; `open` takes it out, so it is never shared.
-    static CACHE: std::cell::RefCell<Option<(Vec<u8>, Doc)>> = const { std::cell::RefCell::new(None) };
+// Reject an entry decoded under different resource limits, even after SET LOCAL.
+struct Cached {
+    bytes: Vec<u8>,
+    doc: Doc,
+    limits: [usize; 3],
 }
 
-fn take_cached(b: &[u8]) -> Option<Doc> {
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if guc::decode_cache_bytes() == 0 {
-            // Disabled since the entry was stored: free it.
-            *c = None;
+fn decode_limits() -> [usize; 3] {
+    [
+        guc::memory_budget(),
+        guc::max_doc_bytes(),
+        guc::max_pending_bytes(),
+    ]
+}
+
+thread_local! {
+    static CACHE: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_cached(b: &[u8]) -> Option<Cached> {
+    let capacity = guc::decode_cache_bytes();
+    let limits = decode_limits();
+    CACHE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let entry = slot.as_ref()?;
+        if entry.bytes.len() > capacity || entry.limits != limits {
+            *slot = None;
             return None;
         }
-        match c.as_ref() {
-            Some((k, _)) if k.as_slice() == b => c.take().map(|(_, d)| d),
-            _ => None,
+        if entry.bytes != b {
+            return None;
         }
+        slot.take()
     })
 }
 
@@ -109,6 +123,30 @@ pub fn random_peer() -> u64 {
     }
 }
 
+/// Keep a document and its key together until the caller finishes reading it.
+/// A cache hit transfers ownership of the key. A miss borrows the SQL input
+/// until we know whether the document is eligible for retention.
+pub struct Opened<'a> {
+    value: Doc,
+    key: Cow<'a, [u8]>,
+}
+
+impl Opened<'_> {
+    pub fn value(&self) -> &Doc {
+        &self.value
+    }
+
+    pub fn into_doc(self) -> Doc {
+        self.value
+    }
+
+    pub fn restore(self) {
+        if self.key.len() <= guc::decode_cache_bytes() && is_envelope(&self.key) {
+            self.value.keep(self.key.into_owned());
+        }
+    }
+}
+
 impl Doc {
     pub fn empty() -> Doc {
         Doc {
@@ -122,10 +160,18 @@ impl Doc {
 
     /// Open an envelope or a raw Loro snapshot / update blob.
     pub fn open(b: &[u8]) -> Doc {
+        Self::open_with_key(b).into_doc()
+    }
+
+    /// Keep the exact cache key for callers returning the unchanged document.
+    pub fn open_with_key(b: &[u8]) -> Opened<'_> {
         limit(b.len(), guc::max_doc_bytes(), "document");
-        if let Some(d) = take_cached(b) {
+        if let Some(entry) = take_cached(b) {
             metrics::add(metrics::M::DocCacheHits, 1);
-            return d;
+            return Opened {
+                value: entry.doc,
+                key: Cow::Owned(entry.bytes),
+            };
         }
         let t = metrics::Timer::start();
         let out = if is_envelope(b) {
@@ -153,7 +199,19 @@ impl Doc {
             d
         };
         metrics::record_open(b.len(), t);
-        out
+        Opened {
+            value: out,
+            key: Cow::Borrowed(b),
+        }
+    }
+
+    /// For observational reads only. Never use for checkout, edits or root creation:
+    /// LoroDoc supports mutation through shared references. Errors drop the entry.
+    pub fn read<R>(b: &[u8], read: impl FnOnce(&Doc) -> R) -> R {
+        let opened = Self::open_with_key(b);
+        let result = read(opened.value());
+        opened.restore();
+        result
     }
 
     pub fn import_update(&self, update: &[u8]) -> loro::ImportStatus {
@@ -243,10 +301,15 @@ impl Doc {
     /// Only documents up to `pg_loro.decode_cache_size` are kept, so a backend holds at
     /// most one decoded document of bounded size between calls; a new entry replaces
     /// (and frees) the previous one.
-    pub fn keep(self, bytes: Vec<u8>) {
+    fn keep(self, bytes: Vec<u8>) {
         if is_envelope(&bytes) && bytes.len() <= guc::decode_cache_bytes() {
             configure(&self.doc);
-            CACHE.with(|c| *c.borrow_mut() = Some((bytes, self)));
+            let entry = Cached {
+                bytes,
+                doc: self,
+                limits: decode_limits(),
+            };
+            CACHE.with(|c| *c.borrow_mut() = Some(entry));
         }
     }
 

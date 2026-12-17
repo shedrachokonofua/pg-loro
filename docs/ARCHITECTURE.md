@@ -57,11 +57,11 @@ A full projection costs O(document): decoding, building Loro's deep value, and c
 2. For each container, it walks up to the nearest ancestor reachable from a root through map keys only. That ancestor is the smallest subtree whose JSON is known to have changed and can be addressed by a `jsonb` path.
 3. It keeps only the shallowest of nested paths, recomputes each subtree's value, and splices it into the old projection with `jsonb_set`. When a root became empty (empty roots are hidden), it uses `jsonb_delete_path` instead.
 
-The splice is used only when the old projection is known to be this binding's projection of the old version. That means the same document id, a projection that is present and that the statement did not assign (the datum is byte-identical to OLD), and, for shallow documents, an old version at or past the shallow root. In every other case, and whenever a path's parent is missing from the old JSON, the trigger builds the full projection. `tests/sql/07_projection.sql` checks the result against a full projection after each of 400 random writes, covering every op kind, concurrent merges, and roots emptied and recreated. `pg_loro.incremental_projection = off` disables the splice.
+The splice is used only when the old projection is known to be this binding's projection of the old version. That means the same document id, a new version that includes the old version, a projection that is present and that the statement did not assign (the datum is byte-identical to OLD), and, for shallow documents, an old version at or past the shallow root. In every other case, and whenever a path's parent is missing from the old JSON, the trigger builds the full projection. `tests/sql/07_projection.sql` checks the result against a full projection after each of 400 random writes, covering every op kind, concurrent merges, and roots emptied and recreated. `pg_loro.incremental_projection = off` disables the splice.
 
 The splice still costs O(projection) inside PostgreSQL, because `jsonb_set` rebuilds the value: 3.5 ms for 1.1 MB. Avoiding that would take a projection split across rows. That is the same structural change as sub-document storage, and it is not implemented.
 
-**Decode cache.** A write decodes the document twice: once in `loro.patch`, and once in the binding trigger that receives the patch's output. Each backend therefore keeps the last document it encoded or that its trigger read, together with the exact envelope bytes it corresponds to. `Doc::open` of byte-identical input takes the cached document instead of decoding. Because the state is a function of the bytes, a hit is correct whatever happened in between: other writers, rollbacks, other documents. Only one entry is kept, and only for envelopes up to `pg_loro.decode_cache_size`. A hit also keeps the document's change store packed (see `loro.repack`).
+**Decode cache.** A write decodes the document twice: once in `loro.patch`, and once in the binding trigger that receives the patch's output. Each backend keeps one decoded document together with its exact envelope bytes. Writes, the binding trigger, `loro.get` and `loro.to_jsonb` can populate this entry. A hit transfers ownership of the existing bytes. Observational reads return the entry only after success. Changing the memory, document or pending-update limits invalidates the entry on the next lookup. `Doc::open` of byte-identical input takes the cached document instead of decoding. Because the state is a function of the bytes, a hit is correct whatever happened in between: other writers, rollbacks, other documents. Only one entry is kept, and only for envelopes up to `pg_loro.decode_cache_size`. A hit also keeps the document's change store packed (see `loro.repack`).
 
 ## Journal
 
@@ -105,7 +105,7 @@ Slow operations log one line, which pg_otel ships as an OTLP log.
 
 ## Unsafe code
 
-Every `unsafe` block has a `SAFETY` comment, and `tests/check_unsafe.sh` enforces that in CI. The blocks fall into two groups.
+The crate denies `unsafe_code` by default. The exceptions are `pg.rs` for tuple and JSONB operations, extension initialization, the worker entry point, the shared telemetry declarations and `with_user`. The trigger and projection planner use safe interfaces. CI runs `tests/check_unsafe.sh` to check for nearby `SAFETY` comments on blocks, functions, implementations and attributes.
 
 PostgreSQL process plumbing:
 
@@ -117,8 +117,8 @@ PostgreSQL process plumbing:
 
 Datums handled in place, where the safe pgrx conversions would copy or re-parse megabytes per write:
 
-- reading raw OLD/NEW attributes in the binding trigger, comparing them with `datumIsEqual`, and detoasting only a 64 KB slice of the OLD document for its header;
-- replacing the trigger's columns in one `heap_modify_tuple`;
+- reading raw OLD/NEW attributes in the binding trigger, comparing them with `datumIsEqual`, and reading the OLD header in a 4 KiB slice, retrying with 64 KiB and then the full value if needed;
+- checking attribute numbers and types before reading raw values, then reusing those checked columns for one `heap_modify_tuple`;
 - building `jsonb` with `jsonb_in`, and splicing with `jsonb_set`, `jsonb_delete_path` and `jsonb #>` on a once-detoasted old projection;
 - returning such a `jsonb` datum from a function.
 

@@ -12,6 +12,20 @@ These numbers come from `tests/10_bench.sh` (`make bench`), run on 2026-12-17.
 
 These are single-machine figures for order of magnitude and scaling. They are not capacity planning.
 
+## Repeat reads and binding changes
+
+A separate comparison used one 1,279,794-byte, 3,000-block document copied in binary format into fresh PostgreSQL 19 clusters. The builds ran in the order revised, baseline, baseline, revised. Each cell lists the two run medians in microseconds, with one warm-up and 100 timed iterations per run using the queries in `tests/10_bench.sh`. The baseline was `c2a0644`. The remaining sections report earlier measurements.
+
+| Operation | Baseline (µs) | Revised (µs) |
+| --- | ---: | ---: |
+| Repeated `loro.get` | 4,098 / 4,099 | 471 / 502 |
+| Bound update with unchanged document | 793 / 774 | 431 / 453 |
+| Repeated `loro.to_jsonb` | 30,452 / 31,112 | 26,752 / 27,382 |
+| One-field `loro.patch` | 7,686 / 7,784 | 7,394 / 7,427 |
+| Bound update with one-field patch | 13,325 / 13,541 | 13,062 / 12,755 |
+
+The repeated reads reuse a single decoded document in one backend. A different backend, alternating documents, a disabled cache or an oversized envelope can all require decoding again. The smaller edit differences are sensitive to run variation. In an earlier comparison with independently generated documents the large bound patch took 12.75 ms on the baseline and 13.16 ms on the revised build.
+
 ## Documents
 
 Each document is a synthetic agent workspace:

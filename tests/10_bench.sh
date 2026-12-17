@@ -80,7 +80,9 @@ row() {
   echo "$line |"
 }
 row "loro.version (header only)"            'SELECT loro.version(doc) FROM sizes WHERE name = $1'
-row "loro.to_jsonb (decode + project)"      'SELECT loro.to_jsonb(doc) FROM sizes WHERE name = $1'
+row "loro.get (repeat field read)" 'SELECT loro.get(doc, $p$findings/k1$p$) FROM sizes WHERE name = $1'
+row "UPDATE bound row: unchanged document" 'UPDATE bound SET name = name WHERE name = $1'
+row "loro.to_jsonb (repeat projection)"      'SELECT loro.to_jsonb(doc) FROM sizes WHERE name = $1'
 row "loro.patch set 1 field (decode+edit+encode)" 'SELECT loro.patch(doc, $j${"op":"set","path":"findings/hot","value":1}$j$, $a$agent:0$a$) FROM sizes WHERE name = $1'
 row "UPDATE bound row: patch 1 field (+ trigger, projection)" 'UPDATE bound SET doc = loro.patch(doc, jsonb_build_object($k$op$k$,$k$set$k$,$k$path$k$,$k$findings/hot$k$,$k$value$k$,random()), $a$agent:0$a$) WHERE name = $1'
 row "loro.patch text_set on one block"      'SELECT loro.patch(doc, jsonb_build_object($k$op$k$,$k$text_set$k$,$k$path$k$,$k$summary$k$,$k$text$k$,$k$new summary$k$), $a$agent:0$a$) FROM sizes WHERE name = $1'

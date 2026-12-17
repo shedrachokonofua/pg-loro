@@ -32,6 +32,7 @@ fmt:
 	cargo fmt
 
 lint:
+	sh tests/check_unsafe.sh
 	cargo fmt --check
 	cargo clippy --release --locked -- -D warnings
 

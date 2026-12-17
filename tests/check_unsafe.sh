@@ -1,18 +1,19 @@
 #!/bin/sh
-# Every `unsafe` block or fn in src/ must be preceded (within 3 lines of the end of the
-# comment) by a `// SAFETY:` comment.
+# Rust enforces deny(unsafe_code) outside the reviewed exceptions.
+# Check the associated SAFETY comments, including impls and unsafe attributes.
 set -eu
-fail=0
-for f in src/*.rs; do
-    awk -v f="$f" '
-        /SAFETY:/ { last = NR; insafe = 1; next }
-        insafe && /^[ ]*\/\// { last = NR; next }
-        { insafe = 0 }
-        /unsafe[ ]*(\{|fn|extern)/ && $0 !~ /^[ ]*\/\// {
-            n++
-            if (NR - last > 3) { printf "%s:%d: unsafe without SAFETY comment\n", f, NR; bad = 1 }
+find src -name '*.rs' -exec awk '
+    FNR == 1 { last = -10; insafe = 0 }
+    /SAFETY:/ { last = FNR; insafe = 1; next }
+    insafe && /^[[:space:]]*\/\// { last = FNR; next }
+    { insafe = 0 }
+    /^[[:space:]]*\/\// { next }
+    /(^|[^[:alnum:]_])unsafe([^[:alnum:]_]|$)/ {
+        n++
+        if (FNR - last > 3) {
+            printf "%s:%d: unsafe without SAFETY comment\n", FILENAME, FNR
+            bad = 1
         }
-        END { exit bad }' "$f" || fail=1
-done
-echo "unsafe sites: $(grep -En 'unsafe[ ]*(\{|fn|extern)' src/*.rs | grep -vc '^\S*:[0-9]*:\s*//')"
-exit $fail
+    }
+    END { printf "unsafe sites: %d\n", n; exit bad }
+' {} +

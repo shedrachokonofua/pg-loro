@@ -48,6 +48,7 @@ fn as_owner<R>(f: impl FnOnce() -> R) -> R {
 /// security context itself if `f` errors (transaction or subtransaction abort).
 /// `restricted` adds SECURITY_RESTRICTED_OPERATION, as autovacuum and REINDEX do when they
 /// run a table owner's code: inside, the code cannot SET ROLE back to the caller.
+#[allow(unsafe_code)]
 pub fn with_user<R>(role: pg_sys::Oid, restricted: bool, f: impl FnOnce() -> R) -> R {
     let mut uid = pg_sys::Oid::INVALID;
     let mut ctx: i32 = 0;

@@ -17,7 +17,9 @@ pub fn register() {
         .load();
 }
 
+#[allow(unsafe_code)]
 #[pg_guard]
+// SAFETY: unique worker entry symbol matching the name and ABI used by register().
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn pg_loro_worker_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);

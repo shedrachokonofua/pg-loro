@@ -106,5 +106,41 @@ DO $$ BEGIN
 END $$;
 RESET pg_loro.decode_cache_size;
 
+-- Read-only operations return the exact decoded document to the cache.
+DO $$
+DECLARE d bytea := (SELECT doc FROM ws WHERE id = 2);
+BEGIN
+  PERFORM loro.get(d, 'findings/cache');
+  PERFORM loro.reset_stats();
+  ASSERT loro.get(d, 'findings/cache') = '4';
+  ASSERT loro.to_jsonb(d) = (SELECT data FROM ws WHERE id = 2);
+  ASSERT (SELECT value FROM loro.stat_counters WHERE metric = 'doc_cache_hits') = 2;
+  SET LOCAL pg_loro.memory_budget = '128MB';
+  PERFORM loro.get(d, 'findings/cache');
+  ASSERT (SELECT value FROM loro.stat_counters WHERE metric = 'doc_cache_hits') = 2;
+  SET LOCAL pg_loro.decode_cache_size = 0;
+  PERFORM loro.get(d, 'findings/cache');
+  PERFORM loro.get(d, 'findings/cache');
+  ASSERT (SELECT value FROM loro.stat_counters WHERE metric = 'doc_cache_hits') = 2;
+END $$;
+
+-- Restoring an older snapshot must remove newer keys from the projection.
+DO $$
+DECLARE original bytea := (SELECT doc FROM ws WHERE id = 2);
+BEGIN
+  UPDATE ws SET doc = loro.patch(doc, '{"op":"set","path":"later/key","value":5}') WHERE id = 2;
+  UPDATE ws SET doc = original WHERE id = 2;
+  ASSERT (SELECT data = loro.to_jsonb(doc) AND version = loro.version(doc) FROM ws WHERE id = 2);
+END $$;
+
+-- A later schema change must be caught before comparing raw column values.
+ALTER TABLE ws ALTER COLUMN version TYPE integer USING 1;
+DO $$ BEGIN
+  UPDATE ws SET id = id WHERE id = 2;
+  RAISE EXCEPTION 'binding accepted a changed column type';
+EXCEPTION WHEN SQLSTATE '55000' THEN
+  ASSERT SQLERRM LIKE '%binding column version%';
+END $$;
+
 DROP TABLE ws;
 SELECT '07_projection: ok';

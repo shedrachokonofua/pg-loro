@@ -229,7 +229,7 @@ All limits raise `54000` before work is done, unless noted:
 - version vectors and frontiers: `max_version_size`, 256 kB;
 - per-lineage actors: `max_actors`, 1024.
 
-Each open document runs under a Loro memory budget (`pg_loro.memory_budget`, 256 MB), and its memory is freed at the end of each call, with one exception. Each backend keeps the last document it wrote, or that its binding trigger read, decoded for reuse. It does so only for documents up to `pg_loro.decode_cache_size` (16 MB of envelope; 0 disables), and only one at a time. The binding trigger reuses the document `loro.patch` just encoded, and the next write to the same row reuses the trigger's. The entry is keyed by the exact envelope bytes, so a hit is correct whatever happened in between. A 1.3 MB document with 3,000 changes peaks at 47 MB backend RSS across `to_jsonb`, `compact`, `changes` and `tree`.
+Each open document runs under a Loro memory budget (`pg_loro.memory_budget`, 256 MB), and its memory is freed at the end of each call, with one exception. Each backend keeps the last eligible document decoded for reuse after writes, binding triggers, `loro.get` and `loro.to_jsonb`. It does so only for documents up to `pg_loro.decode_cache_size` (16 MB of envelope; 0 disables), and only one at a time. The binding trigger reuses the document `loro.patch` just encoded, and the next write to the same row reuses the trigger's. The entry is keyed by the exact envelope bytes, so a hit is correct whatever happened in between. A 1.3 MB document with 3,000 changes peaks at 47 MB backend RSS across `to_jsonb`, `compact`, `changes` and `tree`.
 
 Header reads (`loro.version`, `loro.doc_id`, `loro.frontiers`, `loro.parent_id`) read only a slice of the value. The envelope keeps its small sections first, and PostgreSQL detoasts just the prefix. That takes 88 µs on a 1.3 MB document, against 29 ms for a full decode and projection.
 
@@ -434,7 +434,7 @@ make test          # in-image: 6 SQL suites standalone + preloaded, recovery, co
 make interop       # loro-crdt (JS/WASM) <-> pg_loro, byte-for-byte (needs node on the host)
 make bench         # docs/BENCHMARKS.md tables
 make soak          # SOAK_MINUTES=10: growth, compaction, memory under continuous load
-make lint          # rustfmt; every unsafe block has a SAFETY comment (8 sites)
+make lint          # rustfmt, Clippy and unsafe code checks
 ```
 
 | Suite | Covers |

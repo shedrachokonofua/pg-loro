@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 // pgrx needs TableIterator row types spelled out in #[pg_extern] signatures (aliases break
 // its SQL generation), so long tuple types are expected there.
 #![allow(clippy::type_complexity)]
@@ -23,9 +24,12 @@ mod journal;
 mod metrics;
 mod patch;
 mod paths;
+#[allow(unsafe_code)]
+mod pg;
 mod projection;
 mod worker;
 
+#[allow(unsafe_code)]
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     // SAFETY: reading a postmaster-set global during _PG_init on the main thread.

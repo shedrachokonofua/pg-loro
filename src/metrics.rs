@@ -194,9 +194,11 @@ fn now_epoch() -> u64 {
 }
 
 // SAFETY: only atomics, no pointers; valid at any address and when zeroed.
+#[allow(unsafe_code)]
 unsafe impl pgrx::shmem::PGRXSharedMemory for Telemetry {}
 // SAFETY: name is unique to this extension; initialized by pg_shmem_init! at preload.
 
+#[allow(unsafe_code)]
 static SHARED: pgrx::PgLwLock<Telemetry> = unsafe { pgrx::PgLwLock::new(c"pg_loro_telemetry") };
 static PRELOADED: AtomicBool = AtomicBool::new(false);
 

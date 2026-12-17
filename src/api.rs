@@ -165,7 +165,9 @@ fn loro_patch(
     read_version: default!(Option<&[u8]>, "NULL"),
     on_stale: default!(Option<&str>, "'error'"),
 ) -> Vec<u8> {
-    patch_inner(doc, &ops.0, actor, message, read_version, on_stale).0
+    patch_inner(doc, &ops.0, actor, message, read_version, on_stale)
+        .0
+        .save()
 }
 
 fn patch_inner(
@@ -175,7 +177,7 @@ fn patch_inner(
     message: Option<&str>,
     read_version: Option<&[u8]>,
     on_stale: Option<&str>,
-) -> (Vec<u8>, serde_json::Map<String, Value>, Vec<u8>) {
+) -> (Doc, serde_json::Map<String, Value>, VersionVector) {
     let mut d = match doc {
         Some(b) => Doc::open(b),
         None => Doc::empty(),
@@ -186,11 +188,9 @@ fn patch_inner(
     if let Some(read) = read {
         paths::enforce(&d, &read, &before, &OnStale::parse(on_stale));
     }
-    let update = d
-        .doc
-        .export(ExportMode::updates(&before))
-        .or_fail(Code::Internal, "cannot export patch");
-    (d.save(), created, update)
+    // Only patch_ex needs a serialized delta. A bound write exports
+    // its journal update separately against the actual OLD row.
+    (d, created, before)
 }
 
 /// Like patch, but also returns the Loro update to broadcast and created node ids.
@@ -211,7 +211,12 @@ fn loro_patch_ex(
         name!(version, Vec<u8>),
     ),
 > {
-    let (out, created, update) = patch_inner(doc, &ops.0, actor, message, read_version, on_stale);
+    let (d, created, before) = patch_inner(doc, &ops.0, actor, message, read_version, on_stale);
+    let update = d
+        .doc
+        .export(ExportMode::updates(&before))
+        .or_fail(Code::Internal, "cannot export patch");
+    let out = d.save();
     let v = Header::parse(&out).version().to_vec();
     TableIterator::once((out, update, JsonB(Value::Object(created)), v))
 }
@@ -358,7 +363,7 @@ fn loro_includes(doc: &[u8], version: &[u8]) -> bool {
 
 #[pg_extern(immutable, parallel_safe)]
 fn loro_to_jsonb(doc: &[u8]) -> RawJsonb {
-    Doc::open(doc).projection()
+    Doc::read(doc, Doc::projection)
 }
 
 #[pg_extern(immutable, parallel_safe)]
@@ -374,8 +379,7 @@ fn loro_to_jsonb_at(doc: &[u8], version: &[u8]) -> RawJsonb {
 /// Value at a path: `root/key`, `list/0`, `tree/<node-id>/field`.
 #[pg_extern(immutable, parallel_safe)]
 fn loro_get(doc: &[u8], path: &str) -> Option<JsonB> {
-    let d = Doc::open(doc);
-    get_path(&d.doc, path).map(JsonB)
+    Doc::read(doc, |d| get_path(&d.doc, path).map(JsonB))
 }
 
 fn get_path(d: &LoroDoc, path: &str) -> Option<Value> {

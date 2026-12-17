@@ -2,7 +2,7 @@ ARG PG_MAJOR=19
 ARG PG_DEV_BASE=ghcr.io/cloudnative-pg/postgresql:19.0-standard-trixie@sha256:9955fe9f9b675c4c4ac3891b96ea58a69dc7e029211c9d6a6cd1b2b68deb57c9
 
 ARG RUNTIME_BASE=${PG_DEV_BASE}
-FROM rust:1.99-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS rust
+FROM rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS rust
 
 FROM ${PG_DEV_BASE} AS builder
 ARG PG_MAJOR=19

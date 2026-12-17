@@ -43,7 +43,7 @@ pub extern "C-unwind" fn pg_loro_worker_main(_arg: pg_sys::Datum) {
         cycle += 1;
         // Compaction decodes large documents: run it every 60th cycle only.
         let compact = cycle % 60 == 1;
-        let r = PgTryBuilder::new(|| {
+        PgTryBuilder::new(|| {
             BackgroundWorker::transaction(|| {
                 let installed = Spi::get_one::<bool>(
                     "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_loro')",
@@ -69,7 +69,6 @@ pub extern "C-unwind" fn pg_loro_worker_main(_arg: pg_sys::Datum) {
             warning!("pg_loro_worker: cycle failed: {e:?}");
         })
         .execute();
-        let _ = r;
     }
     log!("pg_loro_worker: shutting down");
 }

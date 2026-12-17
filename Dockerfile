@@ -30,7 +30,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 COPY src/ src/
 COPY sql/ sql/
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
-    touch src/lib.rs && cargo build --release --locked && \
+    touch src/lib.rs && rustup component add clippy && cargo clippy --release --locked -- -D warnings && \
+    cargo build --release --locked && \
     cp target/release/libpg_loro.so /tmp/pg_loro.so && strip --strip-debug /tmp/pg_loro.so
 
 FROM scratch AS artifacts

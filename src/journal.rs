@@ -95,18 +95,34 @@ fn loro_exec_as_owner(
     })
 }
 
-pub fn insert(
-    doc_id: [u8; 16],
-    relation: Option<pg_sys::Oid>,
-    kind: &str,
-    update: &[u8],
-    from_version: &[u8],
-    to_version: &[u8],
-    actor: Option<String>,
-    writers: Vec<String>,
-    paths: Vec<String>,
-    notify: bool,
-) -> i64 {
+/// One journal row to insert.
+pub struct Entry<'a> {
+    pub doc_id: [u8; 16],
+    pub relation: Option<pg_sys::Oid>,
+    pub kind: &'a str,
+    pub update: &'a [u8],
+    pub from_version: &'a [u8],
+    pub to_version: &'a [u8],
+    /// Committing identity; NULL means session_user.
+    pub actor: Option<String>,
+    pub writers: Vec<String>,
+    pub paths: Vec<String>,
+    pub notify: bool,
+}
+
+pub fn insert(e: Entry) -> i64 {
+    let Entry {
+        doc_id,
+        relation,
+        kind,
+        update,
+        from_version,
+        to_version,
+        actor,
+        writers,
+        paths,
+        notify,
+    } = e;
     let seq: i64 = as_owner(|| Spi::get_one_with_args::<i64>(
         "INSERT INTO loro.journal(doc_id, relation, kind, update, from_version, to_version, actor, writers, paths)
          VALUES ($1, $2::oid::regclass, $3, $4, $5, $6, coalesce($7, session_user::text), $8, $9) RETURNING seq",
@@ -231,18 +247,18 @@ fn loro_append(
         );
     }
     let actor = actor.map(str::to_string).or_else(actor_setting);
-    insert(
-        *doc_id.as_bytes(),
-        Some(relation),
-        "append",
+    insert(Entry {
+        doc_id: *doc_id.as_bytes(),
+        relation: Some(relation),
+        kind: "append",
         update,
-        &crate::doc::encode_vv(&m.partial_start_vv),
-        &crate::doc::encode_vv(&m.partial_end_vv),
+        from_version: &crate::doc::encode_vv(&m.partial_start_vv),
+        to_version: &crate::doc::encode_vv(&m.partial_end_vv),
         actor,
-        vec![],
-        vec![],
-        true,
-    )
+        writers: vec![],
+        paths: vec![],
+        notify: true,
+    })
 }
 
 /// Current state including unfolded appends (read path for journal mode).

@@ -1,3 +1,6 @@
+// pgrx needs TableIterator row types spelled out in #[pg_extern] signatures (aliases break
+// its SQL generation), so long tuple types are expected there.
+#![allow(clippy::type_complexity)]
 //! pg_loro: Loro CRDT documents as a native PostgreSQL capability.
 //!
 //! Layers, each usable alone:

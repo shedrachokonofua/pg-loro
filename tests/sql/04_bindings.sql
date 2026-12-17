@@ -56,6 +56,12 @@ BEGIN
   ASSERT (SELECT actor FROM loro.journal WHERE doc_id = loro.doc_id(r.doc)) = session_user;
 END $$;
 
+-- The binding owns the projection and version: direct writes are recomputed from the document.
+UPDATE canvases SET data = '{"forged": true}', version = '\x00';
+DO $$ BEGIN
+  ASSERT (SELECT data = loro.to_jsonb(doc) AND version = loro.version(doc) FROM canvases), 'forged projection survived';
+END $$;
+
 -- The data column is queryable and indexable like any jsonb column.
 CREATE INDEX ON canvases ((data #>> '{meta,title}'));
 DO $$ BEGIN ASSERT (SELECT count(*) FROM canvases WHERE data #>> '{meta,title}' = 'Incident 42') = 1; END $$;

@@ -33,7 +33,7 @@ fmt:
 
 lint:
 	cargo fmt --check
-	cargo clippy --features pg$(PG_MAJOR) -- -D warnings
+	cargo clippy --release --locked -- -D warnings
 
 clean:
 	cargo clean

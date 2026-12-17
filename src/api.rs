@@ -94,10 +94,10 @@ fn loro_from_json(value: JsonB, actor: default!(&str, "'postgres'")) -> Vec<u8> 
 
 fn parse_read(d: &Doc, read: Option<&[u8]>) -> Option<VersionVector> {
     read.map(|r| {
-        if let Ok(f) = Frontiers::decode(r) {
-            if let Some(vv) = d.doc.frontiers_to_vv(&f) {
-                return vv;
-            }
+        if let Ok(f) = Frontiers::decode(r)
+            && let Some(vv) = d.doc.frontiers_to_vv(&f)
+        {
+            return vv;
         }
         decode_vv(r)
     })

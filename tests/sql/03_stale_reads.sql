@@ -83,6 +83,41 @@ BEGIN
   UPDATE ws SET doc = loro.patch(doc, jsonb_build_object('op','tree_delete','tree','blocks','node',b2), 'human');
 END $$;
 
+-- Granularity: maps conflict per key, trees per node.
+DO $$
+DECLARE base bytea; v bytea; d bytea; n1 text; n2 text; detail text;
+BEGIN
+  base := loro.patch(loro.new(), '[{"op":"set","path":"findings/cpu","value":1},
+                                   {"op":"tree_create","tree":"canvas","as":"a"},
+                                   {"op":"tree_create","tree":"canvas","as":"b"},
+                                   {"op":"tree_create","tree":"canvas","as":"f"}]', 'seed');
+  v := loro.version(base);
+  SELECT min(id), max(id) INTO n1, n2 FROM loro.tree(base, 'canvas') WHERE ordinal < 2;
+  -- agent 1 writes findings/latency; agent 2, from the same read, writes findings/errors: no conflict
+  d := loro.patch(base, '{"op":"set","path":"findings/latency","value":412}', 'agent:1', NULL, v);
+  d := loro.patch(d, '{"op":"set","path":"findings/errors","value":3}', 'agent:2', NULL, v);
+  ASSERT loro.get(d, 'findings') = '{"cpu": 1, "errors": 3, "latency": 412}', loro.get(d, 'findings')::text;
+  -- the same key from the same read is stale, and the detail names the key
+  BEGIN
+    PERFORM loro.patch(d, '{"op":"set","path":"findings/latency","value":0}', 'agent:2', NULL, v);
+    RAISE EXCEPTION 'expected stale';
+  EXCEPTION WHEN serialization_failure THEN
+    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+    ASSERT detail = 'stale paths: findings/latency', detail;
+  END;
+  -- two users moving different canvas nodes from the same read: no conflict
+  d := loro.patch(base, jsonb_build_object('op','tree_move','tree','canvas','node',n1,'index',2), 'human:a', NULL, v);
+  d := loro.patch(d, jsonb_build_object('op','tree_move','tree','canvas','node',n2,'index',0), 'human:b', NULL, v);
+  -- moving the same node again from that read is stale, named by node
+  BEGIN
+    PERFORM loro.patch(d, jsonb_build_object('op','tree_move','tree','canvas','node',n1,'index',0), 'human:b', NULL, v);
+    RAISE EXCEPTION 'expected stale';
+  EXCEPTION WHEN serialization_failure THEN
+    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+    ASSERT detail = 'stale paths: canvas/' || n1, detail;
+  END;
+END $$;
+
 -- Client updates get the same check via loro.apply(read_version, on_stale => 'error'),
 -- and loro.stale_paths previews it without writing.
 DO $$

@@ -8,8 +8,11 @@
 use crate::doc::Doc;
 use crate::error::{Code, fail_detail};
 use crate::metrics::{M, add};
-use loro::{ContainerID, ContainerTrait, ID, Index, LoroDoc, VersionVector};
-use std::collections::BTreeSet;
+use loro::{
+    ContainerID, ContainerTrait, ID, Index, JsonMapOp, JsonOpContent, JsonTreeOp, LoroDoc,
+    VersionVector,
+};
+use std::collections::{BTreeSet, HashMap};
 
 pub fn render(doc: &LoroDoc, cid: &ContainerID) -> String {
     match doc.get_path_to_container(cid) {
@@ -44,14 +47,13 @@ pub fn changed_containers(
         if let Some(s) = shallow.get(peer) {
             start = start.max(*s);
         }
-        if *end > start {
-            if let Ok(set) =
+        if *end > start
+            && let Ok(set) =
                 doc.try_get_changed_containers_in(ID::new(*peer, start), (*end - start) as usize)
-            {
-                for c in set {
-                    if !out.contains(&c) {
-                        out.push(c);
-                    }
+        {
+            for c in set {
+                if !out.contains(&c) {
+                    out.push(c);
                 }
             }
         }
@@ -66,7 +68,56 @@ pub fn changed_paths(doc: &LoroDoc, from: &VersionVector, to: &VersionVector) ->
         .collect()
 }
 
+/// What a span of history wrote, at conflict granularity: per container, the map keys or
+/// tree nodes written, or `None` when the whole container counts (text, lists, counters).
+type Written = HashMap<ContainerID, Option<BTreeSet<String>>>;
+
+/// Containers, and within maps and trees the keys and nodes, written by ops in (from, to].
+/// Falls back to whole containers if the span cannot be exported as JSON ops.
+fn written(doc: &LoroDoc, from: &VersionVector, to: &VersionVector) -> Written {
+    // History before a shallow root is gone; start the span at the root.
+    let mut start = from.clone();
+    for (peer, c) in doc.shallow_since_vv().iter() {
+        if start.get(peer).copied().unwrap_or(0) < *c {
+            start.insert(*peer, *c);
+        }
+    }
+    let mut out = Written::new();
+    let Ok(json) = doc.export_json_updates_without_peer_compression(&start, to) else {
+        for c in changed_containers(doc, from, to) {
+            out.insert(c, None);
+        }
+        return out;
+    };
+    for op in json.changes.iter().flat_map(|c| c.ops.iter()) {
+        let unit = match &op.content {
+            JsonOpContent::Map(JsonMapOp::Insert { key, .. } | JsonMapOp::Delete { key }) => {
+                Some(key.clone())
+            }
+            JsonOpContent::Tree(
+                JsonTreeOp::Create { target, .. }
+                | JsonTreeOp::Move { target, .. }
+                | JsonTreeOp::Delete { target },
+            ) => Some(target.to_string()),
+            _ => None,
+        };
+        let slot = out
+            .entry(op.container.clone())
+            .or_insert_with(|| Some(BTreeSet::new()));
+        match (slot.as_mut(), unit) {
+            (Some(set), Some(u)) => {
+                set.insert(u);
+            }
+            (_, None) => *slot = None,
+            (None, Some(_)) => {}
+        }
+    }
+    out
+}
+
 /// Paths both written by the caller's change (before → after) and by others since `read`.
+/// Maps conflict per key and trees per node (`path/key`, `path/<counter@peer>`); other
+/// containers conflict as a whole. Writing into a container deleted since `read` conflicts.
 pub fn stale_paths(
     doc: &LoroDoc,
     read: &VersionVector,
@@ -77,14 +128,27 @@ pub fn stale_paths(
     if read.includes_vv(before) {
         return BTreeSet::new();
     }
-    let theirs = changed_containers(doc, read, before);
-    let ours = changed_containers(doc, before, after);
+    let theirs = written(doc, read, before);
+    let ours = written(doc, before, after);
     let mut out = BTreeSet::new();
-    for c in &ours {
+    for (c, our_units) in &ours {
         let deleted = !doc.has_container(c)
             || matches!(doc.get_container(c.clone()), Some(h) if h.is_deleted());
-        if deleted || theirs.contains(c) {
+        if deleted {
             out.insert(render(doc, c));
+            continue;
+        }
+        match (our_units, theirs.get(c)) {
+            (_, None) => {}
+            (None, Some(_)) | (Some(_), Some(None)) => {
+                out.insert(render(doc, c));
+            }
+            (Some(a), Some(Some(b))) => {
+                let base = render(doc, c);
+                for k in a.intersection(b) {
+                    out.insert(format!("{base}/{k}"));
+                }
+            }
         }
     }
     out

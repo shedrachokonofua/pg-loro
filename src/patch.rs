@@ -220,19 +220,15 @@ impl<'a> Patcher<'a> {
 
     /// Parent for a keyed write: a map, or a tree node's metadata map.
     fn map_parent(&self, segs: &[String]) -> LoroMap {
-        if segs.len() >= 2 {
-            if let Ok(node) = TreeID::try_from(segs[segs.len() - 1].as_str()) {
-                if let Some(Container::Tree(t)) =
-                    self.lookup(&segs[..segs.len() - 1]).or_else(|| {
-                        (segs.len() == 2)
-                            .then(|| Container::Tree(self.doc.get_tree(segs[0].as_str())))
-                    })
-                {
-                    return t
-                        .get_meta(node)
-                        .or_fail(Code::Invalid, &format!("no tree node {node}"));
-                }
-            }
+        if segs.len() >= 2
+            && let Ok(node) = TreeID::try_from(segs[segs.len() - 1].as_str())
+            && let Some(Container::Tree(t)) = self.lookup(&segs[..segs.len() - 1]).or_else(|| {
+                (segs.len() == 2).then(|| Container::Tree(self.doc.get_tree(segs[0].as_str())))
+            })
+        {
+            return t
+                .get_meta(node)
+                .or_fail(Code::Invalid, &format!("no tree node {node}"));
         }
         match self.container_segs(segs, Kind::Map) {
             Container::Map(m) => m,
@@ -242,10 +238,10 @@ impl<'a> Patcher<'a> {
 
     fn list_like(&self, path: &str) -> Container {
         let segs = self.segments(path);
-        if let Some(c) = self.lookup(&segs) {
-            if matches!(c, Container::List(_) | Container::MovableList(_)) {
-                return c;
-            }
+        if let Some(c) = self.lookup(&segs)
+            && matches!(c, Container::List(_) | Container::MovableList(_))
+        {
+            return c;
         }
         self.container_segs(&segs, Kind::List)
     }

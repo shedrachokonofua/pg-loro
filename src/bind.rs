@@ -101,18 +101,29 @@ fn loro_binding_trigger<'a>(
             .is_none(),
         None => false,
     };
-    if is_envelope(&raw) && !projection_missing {
-        if let Some(old) = old_doc.as_deref().filter(|o| is_envelope(o)) {
-            let (a, b) = (Header::parse(old), Header::parse(&raw));
-            if a.doc_id == b.doc_id
-                && a.version() == b.version()
-                && a.pending() == b.pending()
-                && a.folded_seq == b.folded_seq
-            {
-                add(M::TriggerSkips, 1);
-                t.done(Phase::Trigger, raw.len());
-                return Ok(Some(new));
-            }
+    // A direct write to the projection or version column must not survive: the binding
+    // owns them (spec 2.8.4), so any change to them forces a recompute.
+    let derived_untouched = match trigger.old() {
+        Some(o) => [&proj_col, &ver_col]
+            .into_iter()
+            .flatten()
+            .all(|c| same_datum(&o, &new, c)),
+        None => false,
+    };
+    if is_envelope(&raw)
+        && !projection_missing
+        && derived_untouched
+        && let Some(old) = old_doc.as_deref().filter(|o| is_envelope(o))
+    {
+        let (a, b) = (Header::parse(old), Header::parse(&raw));
+        if a.doc_id == b.doc_id
+            && a.version() == b.version()
+            && a.pending() == b.pending()
+            && a.folded_seq == b.folded_seq
+        {
+            add(M::TriggerSkips, 1);
+            t.done(Phase::Trigger, raw.len());
+            return Ok(Some(new));
         }
     }
 
@@ -177,18 +188,18 @@ fn loro_binding_trigger<'a>(
             .into_iter()
             .collect();
         let relid = trigger.relid().ok();
-        crate::journal::insert(
-            d.env.doc_id,
-            relid,
-            "commit",
-            &update,
-            &crate::doc::encode_vv(&from),
-            &crate::doc::encode_vv(&to),
-            crate::journal::actor_setting(),
-            writers(&d.env, &from, &to),
-            changed,
+        crate::journal::insert(crate::journal::Entry {
+            doc_id: d.env.doc_id,
+            relation: relid,
+            kind: "commit",
+            update: &update,
+            from_version: &crate::doc::encode_vv(&from),
+            to_version: &crate::doc::encode_vv(&to),
+            actor: crate::journal::actor_setting(),
+            writers: writers(&d.env, &from, &to),
+            paths: changed,
             notify,
-        );
+        });
     }
 
     if normalized {
@@ -218,4 +229,28 @@ fn writers(
     w.sort_unstable();
     w.dedup();
     w
+}
+
+/// True if column `col` holds the identical datum in `old` and `new`. An UPDATE that does
+/// not assign a column carries its datum over byte for byte (TOAST pointer included), so
+/// this is a cheap test for "the writer did not touch this column". It never reports a
+/// changed value as unchanged; a false "changed" only costs a recompute.
+fn same_datum(
+    old: &PgHeapTuple<'_, impl WhoAllocated>,
+    new: &PgHeapTuple<'_, impl WhoAllocated>,
+    col: &str,
+) -> bool {
+    let (Ok(a), Ok(b)) = (
+        old.get_by_name::<pg_sys::Datum>(col),
+        new.get_by_name::<pg_sys::Datum>(col),
+    ) else {
+        return false;
+    };
+    match (a, b) {
+        (None, None) => true,
+        // SAFETY: both are non-null datums of the same varlena column (jsonb or bytea) in
+        // live tuples of this trigger call; datumIsEqual compares their raw bytes.
+        (Some(a), Some(b)) => unsafe { pg_sys::datumIsEqual(a, b, false, -1) },
+        _ => false,
+    }
 }

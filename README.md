@@ -141,7 +141,7 @@ UPDATE workspaces SET doc = loro.patch(doc, '{"op":"text_set","path":"decision",
 -- DETAIL: stale paths: decision
 ```
 
-Detection works per container: a text, a map, a list or a tree node's metadata. It does not compare individual characters or keys. Edits to other containers made since the read are not conflicts. They merge as usual: agent 2's edit to `owners/release` still applies after agent 1 rewrote `decision`. `on_stale => 'merge'` turns the check off for one call. That is the default for `loro.apply`, because clients usually want convergence. `loro.stale_paths(doc, read_version, update)` previews the check without raising.
+Stale-read checks compare map keys and tree nodes individually. Edits to different keys in the same map can merge. Text and list edits conflict across the whole container. `on_stale => 'merge'` turns the check off for one call. That is the default for `loro.apply`, because clients usually want convergence. `loro.stale_paths(doc, read_version, update)` previews the check without raising.
 
 `40001` is `serialization_failure`, so standard retry loops already handle it: re-read, re-plan, re-patch.
 
@@ -208,7 +208,7 @@ A client keeps its own Loro document and talks to SQL through any transport the 
 
 On the large benchmark document (1.3 MB), a checkpoint-mode `UPDATE` that patches one field takes 12.6 ms, against 7.0 ms for `loro.patch` alone. Before the in-place projection it took 57 ms ([BENCHMARKS](docs/BENCHMARKS.md#write-path-where-the-time-goes)).
 
-Appends require the same right as an update: the caller must be able to lock the source row `FOR KEY SHARE`, which needs `UPDATE` privilege and update RLS.
+Appends require `UPDATE` privilege and must pass the source table’s update RLS policies. Ordinary appends lock the row `FOR KEY SHARE`. Bindings with `allowed_roots` or `max_document_bytes` use `FOR NO KEY UPDATE` to serialize validation.
 
 ## Consistency
 
@@ -429,8 +429,26 @@ Without preload, everything works except shared telemetry and the worker: run `S
 
 ## Testing
 
+### Continuous verification
+
+Proptest exercises CRDT convergence, stale writes, envelope decoding, shallow history and limits. Stateright explores out-of-order commits, fold retries, compaction and pruning. The [invariant registry](docs/invariants.md) maps `INV-LORO-01` through `06` to the code, PG19 regressions and Kani proofs.
+
+**Journal ordering.** Sequence numbers reflect allocation order. A lower sequence can commit after a higher one has folded. A fold checks version coverage before acknowledging each append. If compaction raises `55000` because writers are active or appends remain, let the writers finish, fold the journal and retry compaction.
+
+Run the fast and deep Rust checks from the repository root without PostgreSQL.
+
 ```sh
-make test          # in-image: 6 SQL suites standalone + preloaded, recovery, concurrency, worker, composition
+PROPTEST_CASES=128 cargo test --locked --no-default-features --lib -- --nocapture
+VERIFY_DEEP=1 PROPTEST_CASES=2048 cargo test --locked --no-default-features --lib -- --nocapture
+cargo clippy --locked --no-default-features --lib --tests -- -D warnings
+```
+
+GitLab runs `verify-mr` on merge requests and `verify-nightly` on scheduled pipelines. Both retain logs and regression seeds for 30 days. The optional scheduled `qualify-kani` job checks selected production functions separately. See the registry for exploration bounds and assumptions.
+
+### PostgreSQL 19 tests and benchmarks
+
+```sh
+make test          # in-image: 7 SQL suites standalone + preloaded, recovery, concurrency, worker, composition
 make interop       # loro-crdt (JS/WASM) <-> pg_loro, byte-for-byte (needs node on the host)
 make bench         # docs/BENCHMARKS.md tables
 make soak          # SOAK_MINUTES=10: growth, compaction, memory under continuous load
@@ -445,17 +463,19 @@ make lint          # rustfmt, Clippy and unsafe code checks
 | `04_bindings` | trigger, projection, version, root allow-list, journal paths and writers, attach privileges, dump config |
 | `05_journal_rls` | journal visibility through RLS, append authorization, fold, owner-context maintenance |
 | `06_telemetry` | counters, histograms, Prometheus series, privileges |
+| `07_projection` | projection consistency after document changes |
 | `07_recovery` | immediate (crash) stop under load, pending survival, dump/restore and reinstall |
 | `08_concurrency` | 32 clients, a hot document and 200 cold ones, version chain, peer reuse |
+| `08_journal` | late commits, rolled-back folds, compaction races and restricted appends |
 | `09_worker` | background fold and compaction, cluster-wide telemetry |
 | `12_composition` | pg_lattice over a pg_loro projection, L3 sync (skipped without lattice) |
 | `interop.cjs` | 10 JS↔SQL checks |
 
-CI (`.gitlab-ci.yml`) runs the lint job, then builds the image with `so/ci-templates` image@1. The build runs the full suite, so an image is pushed only if it passes.
+The GitLab image build runs the full PG19 suite before publishing the image.
 
 ## Limits and open questions
 
-- **Per-container conflicts.** Stale-read detection compares containers, not keys or text ranges. A map edited on different keys since the read counts as stale. Finer granularity would need per-key op inspection.
+- **Conflict precision.** If Loro cannot export the operations for a history span, the check falls back to whole containers and may reject disjoint edits.
 - **Checkpoint mode is O(document) per write.** Use journal mode for large hot documents. Sub-document storage, splitting one document across rows, is not implemented.
 - **Projection lag in journal mode.** The projection reflects the last fold. Read `current_jsonb` for up-to-date state.
 - **No path-level authorization.** Authorization is per row. `allowed_roots` is the only intra-document control.

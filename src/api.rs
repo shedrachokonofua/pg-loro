@@ -93,17 +93,6 @@ fn loro_from_json(value: JsonB, actor: default!(&str, "'postgres'")) -> Vec<u8> 
 
 // ---------------------------------------------------------------- writes
 
-fn parse_read(d: &Doc, read: Option<&[u8]>) -> Option<VersionVector> {
-    read.map(|r| {
-        if let Ok(f) = Frontiers::decode(r)
-            && let Some(vv) = d.doc.frontiers_to_vv(&f)
-        {
-            return vv;
-        }
-        decode_vv(r)
-    })
-}
-
 /// Apply a Loro update (or snapshot) from a client. Duplicate and out-of-order
 /// delivery are safe: unmet dependencies are kept in the envelope until they arrive.
 #[pg_extern(volatile)]
@@ -118,7 +107,7 @@ fn loro_apply(
         None => Doc::empty(),
     };
     let before = d.version();
-    let read = read_version_or_skip(&d, read_version);
+    let read = read_version.map(decode_vv);
     let st = d.import_update(update);
     if st.pending.is_some() {
         add(M::PendingSaved, 1);
@@ -127,10 +116,6 @@ fn loro_apply(
         paths::enforce(&d, &read, &before, &OnStale::parse(on_stale));
     }
     d.save()
-}
-
-fn read_version_or_skip(d: &Doc, r: Option<&[u8]>) -> Option<VersionVector> {
-    parse_read(d, r)
 }
 
 #[pg_extern(volatile)]
@@ -183,7 +168,7 @@ fn patch_inner(
         None => Doc::empty(),
     };
     let before = d.version();
-    let read = parse_read(&d, read_version);
+    let read = read_version.map(decode_vv);
     let created = crate::patch::run(&mut d, ops, actor, message);
     if let Some(read) = read {
         paths::enforce(&d, &read, &before, &OnStale::parse(on_stale));
@@ -621,7 +606,7 @@ fn parse_message(msg: Option<&str>, env: &Envelope, peer: u64) -> (Option<String
 #[pg_extern(immutable, parallel_safe)]
 fn loro_changed_paths(doc: &[u8], since: &[u8]) -> SetOfIterator<'static, String> {
     let d = Doc::open(doc);
-    let from = parse_read(&d, Some(since)).unwrap();
+    let from = decode_vv(since);
     SetOfIterator::new(
         paths::changed_paths(&d.doc, &from, &d.version())
             .into_iter()
@@ -637,7 +622,7 @@ fn loro_stale_paths(
     update: &[u8],
 ) -> SetOfIterator<'static, String> {
     let d = Doc::open(doc);
-    let read = read_version_or_skip(&d, Some(read_version)).unwrap();
+    let read = decode_vv(read_version);
     let before = d.version();
     d.import_update(update);
     SetOfIterator::new(

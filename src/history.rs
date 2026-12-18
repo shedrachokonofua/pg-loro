@@ -142,6 +142,16 @@ pub fn stale_paths(
     out
 }
 
+/// Read tokens are version vectors with exclusive counters. The same bytes
+/// can decode as inclusive frontier IDs once the next operation arrives.
+/// Decoding must never depend on the current document's history.
+pub fn decode_version(bytes: &[u8]) -> loro::LoroResult<VersionVector> {
+    if bytes.is_empty() {
+        return Ok(VersionVector::default());
+    }
+    VersionVector::decode(bytes)
+}
+
 /// Canonical version vector bytes: Loro encodes in hash-map order, so equal versions can
 /// differ byte-wise. Rebuilding from sorted entries makes `=` on versions meaningful.
 pub fn encode_vv(vv: &VersionVector) -> Vec<u8> {

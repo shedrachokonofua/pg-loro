@@ -345,10 +345,7 @@ impl Doc {
 
 pub fn decode_vv(b: &[u8]) -> VersionVector {
     limit(b.len(), guc::max_version_bytes(), "version vector");
-    if b.is_empty() {
-        return VersionVector::default();
-    }
-    VersionVector::decode(b).or_fail(Code::Corrupt, "invalid Loro version vector")
+    crate::history::decode_version(b).or_fail(Code::Corrupt, "invalid Loro version vector")
 }
 
 pub fn decode_frontiers(b: &[u8]) -> Frontiers {
@@ -368,7 +365,7 @@ pub fn cheap_version(b: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Accept a version vector *or* frontiers wherever a version is asked for.
+/// Legacy frontier-compatible history selectors. Never use for read_version.
 pub fn to_frontiers(d: &LoroDoc, version: &[u8]) -> Frontiers {
     if let Ok(f) = Frontiers::decode(version)
         && d.frontiers_to_vv(&f).is_some()

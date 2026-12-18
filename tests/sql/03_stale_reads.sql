@@ -137,4 +137,49 @@ BEGIN
   ASSERT (SELECT count(*) FROM loro.stale_paths(a, loro.version(a), ub)) = 0, 'fresh read: nothing stale';
 END $$;
 
+-- INV-LORO-02: test the bytea read token, including when its counter is
+-- also a valid operation ID on the newer document.
+DO $$
+DECLARE
+  seed bytea := loro.patch(loro.new(), '{"op":"set","path":"doc/decision","value":1}', 'A');
+  base bytea; v bytea; newer bytea; delta bytea; actor text; detail text;
+  paths text[]; rejected boolean;
+  edit jsonb := '{"op":"set","path":"doc/decision","value":3}';
+BEGIN
+  -- A returns alone, C is fresh, D returns with A unchanged, then both advance.
+  FOREACH actor IN ARRAY ARRAY['A','C','D','both'] LOOP
+    base := seed;
+    IF actor IN ('D','both') THEN
+      base := loro.patch(base,'{"op":"set","path":"doc/other","value":0}', 'D');
+    END IF;
+    v := loro.version(base);
+    newer := base;
+    IF actor='both' THEN
+      newer := loro.patch(base,'{"op":"set","path":"doc/unrelated","value":1}', 'A');
+    END IF;
+    newer := loro.patch(newer,'{"op":"set","path":"doc/decision","value":2}',CASE WHEN actor='both' THEN 'D' ELSE actor END);
+    delta := loro.diff(loro.patch(base,edit,'B'),v);
+    paths := ARRAY(SELECT loro.stale_paths(newer,v,delta));
+    rejected := false;
+    BEGIN
+      PERFORM loro.patch(newer,edit,'B',NULL,v,'error');
+    EXCEPTION WHEN serialization_failure THEN
+      GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+      ASSERT detail = 'stale paths: doc/decision', detail;
+      rejected := true;
+    END;
+    ASSERT rejected AND paths=ARRAY['doc/decision'],actor;
+    ASSERT 'doc' IN (SELECT loro.changed_paths(newer,v)),actor;
+    BEGIN
+      PERFORM loro.apply(newer,delta,v,'error');
+      RAISE EXCEPTION 'stale update accepted after writer %',actor;
+    EXCEPTION WHEN serialization_failure THEN
+      GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+      ASSERT detail = 'stale paths: doc/decision', detail;
+    END;
+    PERFORM loro.patch(newer,'{"op":"set","path":"doc/other","value":4}', 'B',NULL,v,'error');
+    PERFORM loro.patch(newer,edit,'B',NULL,loro.version(newer),'error');
+  END LOOP;
+END $$;
+
 SELECT '03_stale_reads: ok';

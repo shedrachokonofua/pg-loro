@@ -42,8 +42,10 @@ proptest! {
     }
 
     #[test]
-    fn conflict(a in 0usize..4, b in 0usize..4, delete in any::<bool>()) {
+    fn conflict(a in 0usize..4, b in 0usize..4, delete in any::<bool>(),
+                writer in 1u64..4, editor in 1u64..5, second_peer in any::<bool>()) {
         let d = LoroDoc::new();
+        d.set_peer_id(1).unwrap();
         let m = d.get_map("m");
         let t = d.get_tree("t");
         let nodes: Vec<_> = (0..5).map(|_| t.create(None).unwrap()).collect();
@@ -51,7 +53,14 @@ proptest! {
             m.insert(&i.to_string(), 1).unwrap();
         }
         d.commit();
-        let read = d.oplog_vv();
+        if second_peer {
+            d.set_peer_id(2).unwrap();
+            m.insert("other", 1).unwrap();
+            d.commit();
+        }
+        let original = d.oplog_vv();
+        let token = encode_vv(&original);
+        d.set_peer_id(writer).unwrap();
         if delete {
             m.delete(&a.to_string()).unwrap()
         } else {
@@ -60,6 +69,9 @@ proptest! {
         t.mov(nodes[a], nodes[4]).unwrap();
         d.commit();
         let before = d.oplog_vv();
+        let read = decode_version(&token).unwrap();
+        prop_assert_eq!(&read, &original);
+        d.set_peer_id(editor).unwrap();
         m.insert(&b.to_string(), 3).unwrap();
         t.delete(nodes[b]).unwrap();
         d.commit();
@@ -280,4 +292,31 @@ fn explore() {
         checker.state_count()
     );
     checker.assert_properties();
+}
+
+#[test]
+fn returning_peer_read_token() {
+    let d = LoroDoc::new();
+    d.set_peer_id(1).unwrap();
+    let map = d.get_map("doc");
+    map.insert("decision", 1).unwrap();
+    d.commit();
+    let read = d.oplog_vv();
+    let bytes = encode_vv(&read);
+    map.insert("decision", 2).unwrap();
+    d.commit();
+    let before = d.oplog_vv();
+    // A one-peer VV at counter 1 also names operation 1@1 as a frontier.
+    // That operation exists only after the second write.
+    let frontier = loro::Frontiers::decode(&bytes).unwrap();
+    assert_eq!(d.frontiers_to_vv(&frontier).unwrap(), before);
+    let parsed = decode_version(&bytes).unwrap();
+    assert_eq!(parsed, read);
+    d.set_peer_id(2).unwrap();
+    map.insert("decision", 3).unwrap();
+    d.commit();
+    let after = d.oplog_vv();
+    let expected = std::collections::BTreeSet::from(["doc/decision".to_string()]);
+    assert_eq!(stale_paths(&d, &read, &before, &after), expected);
+    assert_eq!(stale_paths(&d, &parsed, &before, &after), expected);
 }

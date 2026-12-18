@@ -105,7 +105,17 @@ fn loro_binding_trigger<'a>(
     }
     let old_doc = doc.old_head();
     let old_header = old_doc.as_deref().and_then(Header::parse_prefix);
+    if is_envelope(raw) && raw[5] & crate::envelope::FLAG_SHALLOW != 0 {
+        let h = Header::parse(raw);
+        if old_header
+            .as_ref()
+            .is_none_or(|a| a.folded_seq == h.folded_seq)
+        {
+            crate::journal::guard_compaction(h.doc_id);
+        }
+    }
     if is_envelope(raw)
+        && allowed.is_empty()
         && !projection_missing
         && derived_untouched
         && let Some(a) = &old_header
@@ -140,25 +150,7 @@ fn loro_binding_trigger<'a>(
     };
     let to = d.version();
 
-    if !allowed.is_empty() {
-        let roots = roots_changed(&d.doc, &from, &to);
-        let bad: Vec<&String> = roots.iter().filter(|r| !allowed.contains(r)).collect();
-        if !bad.is_empty() {
-            add(M::ForbiddenRejections, 1);
-            fail_detail(
-                Code::Forbidden,
-                "update writes root containers this binding does not allow",
-                &format!(
-                    "roots: {}; allowed: {}",
-                    bad.iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    allowed.join(", ")
-                ),
-            );
-        }
-    }
+    check_roots(d, &from, &allowed);
 
     // Containers this write changed: drives the incremental projection and the journal.
     let same_doc = old_id == Some(d.env.doc_id);
@@ -200,7 +192,7 @@ fn loro_binding_trigger<'a>(
 
     let folding = d.env.folded_seq > old_folded && old_id == Some(d.env.doc_id);
     if folding {
-        crate::journal::mark_folded(d.env.doc_id, d.env.folded_seq);
+        crate::journal::mark_folded(d.env.doc_id, &to);
     } else if journal && !from.includes_vv(&to) {
         let tj = Timer::start();
         let update = d
@@ -237,6 +229,9 @@ fn loro_binding_trigger<'a>(
     let n = raw.len();
     if normalized {
         let env = opened.into_doc().save();
+        if max_bytes > 0 {
+            crate::doc::limit(env.len(), max_bytes, "normalized document");
+        }
         sets.push(Set::Bytes(&doc, Some(env)));
     } else {
         // The next write to this row in this backend starts from these bytes.
@@ -272,4 +267,47 @@ fn shallow_covered(doc: &loro::LoroDoc, from: &VersionVector) -> bool {
     doc.shallow_since_vv()
         .iter()
         .all(|(p, c)| from.get(p).copied().unwrap_or(0) >= *c)
+}
+
+pub fn check_roots(d: &Doc, from: &VersionVector, allowed: &[String]) {
+    if !allowed.is_empty() {
+        if d.doc
+            .export_pending_updates()
+            .or_fail(Code::Internal, "cannot inspect pending updates")
+            .is_some()
+        {
+            fail(
+                Code::Forbidden,
+                "pending updates cannot be checked against allowed_roots",
+            );
+        }
+        let to = d.version();
+        let mut roots = roots_changed(&d.doc, from, &to);
+        // A shallow snapshot may have no exportable delta. Inspect actual root
+        // names too, without splitting client-controlled names on slashes.
+        if let loro::LoroValue::Map(map) = d.doc.get_deep_value() {
+            roots.extend(map.keys().map(|k| k.to_string()));
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        let bad: Vec<&String> = roots
+            .iter()
+            .filter(|r| !crate::decision::permitted(allowed, r))
+            .collect();
+        if !bad.is_empty() {
+            add(M::ForbiddenRejections, 1);
+            fail_detail(
+                Code::Forbidden,
+                "update writes root containers this binding does not allow",
+                &format!(
+                    "roots: {}; allowed: {}",
+                    bad.iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    allowed.join(", ")
+                ),
+            );
+        }
+    }
 }

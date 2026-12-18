@@ -344,6 +344,13 @@ BEGIN
     RAISE EXCEPTION 'pg_loro: %.% must be a bytea column (found %)', relation, doc_column, coalesce(t, 'nothing')
       USING ERRCODE = '42804';
   END IF;
+  -- Trigger arguments use a comma-delimited representation. Never silently
+  -- widen an empty or ambiguous allowlist into an unrestricted binding.
+  IF allowed_roots IS NOT NULL AND (cardinality(allowed_roots)=0 OR EXISTS (
+    SELECT FROM unnest(allowed_roots) AS r WHERE r IS NULL OR r='' OR r LIKE '%,%'
+  )) THEN
+    RAISE EXCEPTION 'pg_loro: invalid allowed_roots' USING ERRCODE='22023';
+  END IF;
   IF projection_column IS NOT NULL THEN
     SELECT format_type(atttypid, atttypmod) INTO t FROM pg_attribute
      WHERE attrelid = relation AND attname = projection_column AND NOT attisdropped AND attgenerated = '';

@@ -2,7 +2,7 @@
 //!
 //! * `commit` rows are written by the binding trigger: the exact Loro update between the
 //!   old and new row version, so observers (agents, SSE fan-out, pg-stream/CDC) receive
-//!   only committed changes in commit order of their sequence.
+//!   committed changes in allocation order (commit order can differ).
 //! * `append` rows are written by `loro.append()` for hot documents: an update costs one
 //!   small insert (WAL ≈ update size) instead of rewriting the checkpoint. Readers use
 //!   `loro.current(doc)`; maintenance folds appends into the row (`loro.fold`).
@@ -155,11 +155,30 @@ pub fn insert(e: Entry) -> i64 {
     seq
 }
 
-pub fn mark_folded(doc_id: [u8; 16], upto: i64) {
+pub fn mark_folded(doc_id: [u8; 16], version: &loro::VersionVector) {
+    // Never acknowledge by sequence range. A lower sequence may have committed
+    // since fold_into took its snapshot. Keep pending dependencies until applied.
+    let ids: Vec<i64> = Spi::connect(|c| {
+        c.select(
+            "SELECT seq,to_version FROM loro.journal WHERE doc_id=$1 AND kind='append'",
+            None,
+            &[Uuid::from_bytes(doc_id).into()],
+        )
+        .map(|rows| {
+            rows.filter_map(|row| {
+                let bytes = row.get::<Vec<u8>>(2).ok()??;
+                crate::history::covers(version, &crate::doc::decode_vv(&bytes))
+                    .then(|| row.get::<i64>(1).ok().flatten())
+                    .flatten()
+            })
+            .collect()
+        })
+    })
+    .or_fail(Code::Internal, "cannot check folded versions");
     as_owner(|| {
         Spi::run_with_args(
-            "UPDATE loro.journal SET kind = 'folded' WHERE doc_id = $1 AND kind = 'append' AND seq <= $2",
-            &[Uuid::from_bytes(doc_id).into(), upto.into()],
+            "UPDATE loro.journal SET kind = 'folded' WHERE doc_id = $1 AND kind = 'append' AND seq = ANY($2)",
+            &[Uuid::from_bytes(doc_id).into(), ids.into()],
         )
     })
     .or_fail(Code::Internal, "cannot mark folded updates");
@@ -172,9 +191,9 @@ pub fn fold_into(d: &mut Doc) -> usize {
     let rows: Vec<(i64, Vec<u8>)> = Spi::connect(|c| {
         c.select(
             "SELECT seq, update FROM loro.journal
-             WHERE doc_id = $1 AND kind = 'append' AND seq > $2 ORDER BY seq",
+             WHERE doc_id = $1 AND kind = 'append' ORDER BY seq",
             None,
-            &[id.into(), d.env.folded_seq.into()],
+            &[id.into()],
         )
         .map(|tab| {
             tab.map(|r| {
@@ -195,10 +214,42 @@ pub fn fold_into(d: &mut Doc) -> usize {
     d.doc
         .import_batch(&blobs)
         .or_fail(Code::Corrupt, "cannot fold journal updates");
-    d.env.folded_seq = rows.last().map(|(s, _)| *s).unwrap_or(d.env.folded_seq);
+    d.env.folded_seq = crate::decision::next_checkpoint(d.env.folded_seq, rows[n - 1].0)
+        .or_fail(Code::Limit, "checkpoint overflow");
     add(M::FoldedUpdates, n as u64);
     t.done(Phase::Fold, blobs.iter().map(Vec::len).sum());
     n
+}
+
+/// Ordinary appends are compatible with one another and with folding. Only
+/// advancing a shallow root needs exclusion. Hash collisions only cause retries.
+fn history_lock(id: Uuid, exclusive: bool) -> bool {
+    let sql = if exclusive {
+        "SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended($1::uuid::text, 1346849874))"
+    } else {
+        "SELECT pg_catalog.pg_try_advisory_xact_lock_shared(pg_catalog.hashtextextended($1::uuid::text, 1346849874))"
+    };
+    Spi::get_one_with_args::<bool>(sql, &[id.into()])
+        .ok()
+        .flatten()
+        == Some(true)
+}
+
+pub fn guard_compaction(doc_id: [u8; 16]) {
+    let id = Uuid::from_bytes(doc_id);
+    let exclusive = history_lock(id, true);
+    let pending = Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS(SELECT FROM loro.journal WHERE doc_id=$1 AND kind='append')",
+        &[id.into()],
+    )
+    .ok()
+    .flatten();
+    if !crate::decision::can_compact(exclusive, pending) {
+        crate::error::fail(
+            Code::State,
+            "fold outstanding journal appends before compacting",
+        );
+    }
 }
 
 /// Journal-mode write: record an update without rewriting the row.
@@ -218,35 +269,55 @@ fn loro_append(
     if !matches!(m.mode, loro::EncodedBlobMode::Updates) {
         crate::error::fail(Code::Invalid, "append takes Loro updates, not snapshots");
     }
-    let col = Spi::get_one_with_args::<String>(
-        "SELECT doc_column::text FROM loro.bindings WHERE relation = $1::oid::regclass AND mode = 'journal' LIMIT 1",
+    if !history_lock(doc_id, false) {
+        crate::error::fail(
+            Code::State,
+            "document is being compacted; retry after synchronization",
+        );
+    }
+    let (col,allowed,max_bytes)=Spi::get_three_with_args::<String,Vec<String>,i32>(
+        "SELECT doc_column::text, allowed_roots, max_document_bytes FROM loro.bindings WHERE relation = $1::oid::regclass AND mode = 'journal' LIMIT 1",
+        &[(relation.to_u32() as i64).into()],
+    ).or_fail(Code::State,"cannot load journal binding");
+    let col = pgrx::spi::quote_identifier(
+        col.or_fail(Code::State, "relation has no journal-mode pg_loro binding"),
+    );
+    let table = Spi::get_one_with_args::<String>(
+        "SELECT $1::oid::regclass::text",
         &[(relation.to_u32() as i64).into()],
     )
     .ok()
     .flatten()
-    .or_fail(Code::State, "relation has no journal-mode pg_loro binding");
-    let found = Spi::get_one_with_args::<bool>(
-        &format!(
-            "SELECT true FROM {} WHERE loro.doc_id({}) = $1 FOR KEY SHARE",
-            Spi::get_one_with_args::<String>(
-                "SELECT $1::oid::regclass::text",
-                &[(relation.to_u32() as i64).into()]
-            )
-            .ok()
-            .flatten()
-            .or_fail(Code::Internal, "relation name"),
-            pgrx::spi::quote_identifier(&col)
-        ),
-        &[doc_id.into()],
-    )
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if !found {
-        crate::error::fail(
-            Code::Forbidden,
-            "no such document visible for update in that relation",
+    .or_fail(Code::Internal, "relation name");
+    let denied = "no such document visible for update in that relation";
+    let restricted = allowed.is_some() || max_bytes.is_some();
+    let lock = if restricted {
+        "NO KEY UPDATE"
+    } else {
+        "KEY SHARE"
+    };
+    // Keep the unrestricted hot path a TOAST prefix read. On a shallow
+    // document, test import before accepting an update based on trimmed history.
+    let (found,raw)=Spi::get_two_with_args::<bool,Vec<u8>>(
+        &format!("SELECT true,CASE WHEN $2 OR (get_byte(substring({col} FROM 1 FOR 6),5) & 1)=1 THEN {col} END FROM {table} WHERE loro.doc_id({col})=$1 FOR {lock}"),
+        &[doc_id.into(),restricted.into()]
+    ).or_fail(Code::Forbidden,denied);
+    if found != Some(true) {
+        crate::error::fail(Code::Forbidden, denied);
+    }
+    if let Some(raw) = raw {
+        let mut d = Doc::open(&raw);
+        fold_into(&mut d);
+        let from = d.version();
+        d.doc.import(update).or_fail(
+            Code::State,
+            "cannot append at this history root; synchronize first",
         );
+        crate::bind::check_roots(&d, &from, &allowed.unwrap_or_default());
+        let saved = d.save();
+        if let Some(max) = max_bytes {
+            limit(saved.len(), max as usize, "journal document");
+        }
     }
     let actor = actor.map(str::to_string).or_else(actor_setting);
     insert(Entry {

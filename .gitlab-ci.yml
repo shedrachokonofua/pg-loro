@@ -39,3 +39,52 @@ lint:
     - rustup component add rustfmt
     - cargo fmt --check
     - sh tests/check_unsafe.sh
+
+.rust-verification:
+  stage: test
+  image: rust:1.100-slim-trixie
+  script:
+    - rustup component add clippy
+    - cargo clippy --locked --no-default-features --lib --tests -- -D warnings
+    - |
+      set -o pipefail
+      cargo test --locked --no-default-features --lib -- --nocapture 2>&1 | tee verification.log
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - verification.log
+      - "**/proptest-regressions/**"
+      - "**/*.regressions"
+
+verify-mr:
+  extends: .rust-verification
+  variables:
+    PROPTEST_CASES: "128"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+verify-nightly:
+  extends: .rust-verification
+  variables:
+    PROPTEST_CASES: "2048"
+    VERIFY_DEEP: "1"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+
+qualify-kani:
+  stage: test
+  image: rust:1.100-trixie
+  allow_failure: true
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  script:
+    - cargo install kani-verifier --version 0.68.0 --locked
+    - kani setup
+    - |
+      set -o pipefail
+      timeout -k 10s 120s kani proofs.rs 2>&1 | tee kani.log
+  artifacts:
+    when: always
+    paths: [kani.log]

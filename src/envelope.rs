@@ -31,7 +31,7 @@ pub struct Envelope {
     pub flags: u8,
     pub doc_id: [u8; 16],
     pub parent_id: [u8; 16],
-    /// Highest `loro.journal` sequence folded into this value (journal mode).
+    /// Monotone checkpoint generation, at least the highest folded sequence (journal mode).
     pub folded_seq: i64,
     pub snapshot: Vec<u8>,
     pub pending: Vec<u8>,
@@ -54,7 +54,7 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> &'a [u8] {
-        if self.at + n > self.b.len() {
+        if n > self.b.len().saturating_sub(self.at) {
             fail(Code::Corrupt, "truncated pg_loro document envelope");
         }
         let s = &self.b[self.at..self.at + n];
@@ -86,7 +86,7 @@ const S_SNAPSHOT: usize = 5;
 
 /// Fixed header fields from a prefix of a value: `None` if the prefix is not an envelope.
 pub fn head_ids(prefix: &[u8]) -> Option<([u8; 16], [u8; 16])> {
-    if !is_envelope(prefix) {
+    if !is_envelope(prefix) || prefix[4] != FORMAT {
         return None;
     }
     Some((
@@ -98,17 +98,18 @@ pub fn head_ids(prefix: &[u8]) -> Option<([u8; 16], [u8; 16])> {
 /// Section `idx` from a prefix of an envelope; `None` if the prefix is not an envelope or
 /// is too short to contain the section (the caller then falls back to the whole value).
 pub fn head_section(prefix: &[u8], idx: usize) -> Option<&[u8]> {
-    if !is_envelope(prefix) || prefix[4] != FORMAT {
+    if !is_envelope(prefix) || prefix[4] != FORMAT || idx >= SECTIONS {
         return None;
     }
     let mut at = HEADER;
     for i in 0..=idx {
-        let n = u32::from_le_bytes(prefix.get(at..at + 4)?.try_into().unwrap()) as usize;
+        let n = u32::from_le_bytes(prefix.get(at..at + 4)?.try_into().unwrap());
         at += 4;
+        let end = crate::decision::section_end(at, n, prefix.len())?;
         if i == idx {
-            return prefix.get(at..at + n);
+            return prefix.get(at..end);
         }
-        at += n;
+        at = end;
     }
     None
 }
@@ -152,10 +153,11 @@ impl<'a> Header<'a> {
         let mut sections: [&[u8]; SECTIONS] = [&[]; SECTIONS];
         let mut at = HEADER;
         for s in sections.iter_mut().take(S_SNAPSHOT) {
-            let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
+            let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?);
             at += 4;
-            *s = b.get(at..at + n)?;
-            at += n;
+            let end = crate::decision::section_end(at, n, b.len())?;
+            *s = b.get(at..end)?;
+            at = end;
         }
         Some(Header {
             flags: b[5],
@@ -245,7 +247,11 @@ impl Envelope {
         out.extend_from_slice(&self.parent_id);
         out.extend_from_slice(&self.folded_seq.to_le_bytes());
         for s in sections {
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(
+                &u32::try_from(s.len())
+                    .unwrap_or_else(|_| fail(Code::Limit, "section too large"))
+                    .to_le_bytes(),
+            );
             out.extend_from_slice(s);
         }
         out

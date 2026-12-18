@@ -21,7 +21,11 @@ pg18 = []
 
 [dependencies]
 loro = { version = "=1.21.1", features = ["jsonpath"] }
-pgrx = { version = "=0.20.1", default-features = false }
+pgrx = { version = "=0.20.1", default-features = false, optional = true }
 serde_json = "1"
 thiserror = "2"
 getrandom = "0.4"
+
+[dev-dependencies]
+proptest = "1.12"
+stateright = "0.31"

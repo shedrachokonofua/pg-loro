@@ -460,14 +460,11 @@ fn loro_info(doc: &[u8]) -> JsonB {
 fn loro_diff(doc: &[u8], since: default!(Option<&[u8]>, "NULL")) -> Vec<u8> {
     let d = Doc::open(doc);
     let v = since.map(decode_vv).unwrap_or_default();
-    if !d.env.fork_base.is_empty() || d.doc.is_shallow() {
-        let sv = d.doc.shallow_since_vv().to_vv();
-        if d.doc.is_shallow() && !v.includes_vv(&sv) {
-            fail(
-                Code::State,
-                "peer is older than the compacted history: send it a snapshot (loro.export_snapshot)",
-            );
-        }
+    if !paths::retained(&d.doc, &v) {
+        fail(
+            Code::State,
+            "peer is older than the compacted history: send it a snapshot (loro.export_snapshot)",
+        );
     }
     let out = d
         .doc
@@ -771,11 +768,14 @@ pub fn compact_doc(d: Doc, f: &Frontiers, before_len: usize) -> Vec<u8> {
         .or_fail(Code::State, "cannot compact at that version");
     let nd = crate::doc::Doc {
         doc: {
-            let x = LoroDoc::new();
+            let x = crate::doc::budgeted();
             x.import(&shallow)
                 .or_fail(Code::Internal, "cannot reload compacted document");
             if !d.env.pending.is_empty() {
-                let _ = x.import(&d.env.pending);
+                x.import(&d.env.pending).or_fail(
+                    Code::State,
+                    "cannot retain pending updates during compaction",
+                );
             }
             x
         },

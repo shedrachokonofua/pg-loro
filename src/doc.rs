@@ -7,7 +7,7 @@ use loro::{EncodedBlobMode, ExportMode, Frontiers, LoroDoc, MemoryBudget, Versio
 use std::borrow::Cow;
 
 pub fn limit(n: usize, max: usize, what: &str) {
-    if n > max {
+    if !crate::decision::within_limit(n, max) {
         fail(
             Code::Limit,
             &format!("{what} is {n} bytes, over the {max} byte limit"),
@@ -21,7 +21,7 @@ pub struct Doc {
     pub env: Envelope,
 }
 
-fn budgeted() -> LoroDoc {
+pub(crate) fn budgeted() -> LoroDoc {
     let d = LoroDoc::new();
     configure(&d);
     d
@@ -265,23 +265,13 @@ impl Doc {
     /// Serialize back into an envelope, enforcing size limits.
     pub fn save(mut self) -> Vec<u8> {
         let t = metrics::Timer::start();
-        self.doc.commit();
-        let shallow = self.doc.is_shallow();
-        let snapshot = self
-            .doc
-            .export(ExportMode::Snapshot)
-            .or_fail(Code::Internal, "cannot encode Loro snapshot");
-        let pending = self
-            .doc
-            .export_pending_updates()
-            .or_fail(Code::Internal, "cannot encode pending updates")
-            .unwrap_or_default();
-        limit(pending.len(), guc::max_pending_bytes(), "pending updates");
-        self.env.snapshot = snapshot;
-        self.env.pending = pending;
-        self.env.version = encode_vv(&self.doc.oplog_vv());
-        self.env.frontiers = self.doc.oplog_frontiers().encode();
-        self.env.flags = if shallow { FLAG_SHALLOW } else { 0 };
+        crate::history::checkpoint(&self.doc, &mut self.env)
+            .or_fail(Code::Internal, "cannot encode checkpoint");
+        limit(
+            self.env.pending.len(),
+            guc::max_pending_bytes(),
+            "pending updates",
+        );
         limit(
             self.env.version.len(),
             guc::max_version_bytes(),
@@ -389,14 +379,4 @@ pub fn to_frontiers(d: &LoroDoc, version: &[u8]) -> Frontiers {
     d.vv_to_frontiers(&vv)
 }
 
-/// Canonical version vector bytes: Loro encodes in hash-map order, so equal versions can
-/// differ byte-wise. Rebuilding from sorted entries makes `=` on versions meaningful.
-pub fn encode_vv(vv: &VersionVector) -> Vec<u8> {
-    let mut e: Vec<(u64, i32)> = vv.iter().map(|(p, c)| (*p, *c)).collect();
-    e.sort_unstable();
-    let mut canon = VersionVector::default();
-    for (p, c) in e {
-        canon.insert(p, c);
-    }
-    canon.encode()
-}
+pub use crate::history::encode_vv;
